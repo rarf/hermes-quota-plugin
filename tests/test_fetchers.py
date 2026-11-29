@@ -849,6 +849,45 @@ class AnthropicBuiltinFetcherTests(unittest.TestCase):
         self.assertEqual(res.windows[0].reset_at, "2026-09-23T09:00:00+00:00")
         self.assertEqual(res.details, ["Extra usage: 1.00 / 5.00 USD"])
 
+    def _extra_details(self, payload):
+        import quota_providers.builtin as builtin
+
+        with mock.patch.object(builtin, "_anthropic_usage_payload",
+                               return_value=(payload, None)):
+            return self._fetch().details
+
+    def test_extra_usage_decimal_places_are_minor_units(self):
+        """``used_credits`` is in cents when ``decimal_places`` is reported."""
+        details = self._extra_details({
+            "five_hour": {"utilization": 7.0, "resets_at": "2026-11-29T08:00:00Z"},
+            "extra_usage": {
+                "is_enabled": True,
+                "monthly_limit": 2000,
+                "used_credits": 66.0,
+                "currency": "USD",
+                "decimal_places": 2,
+            },
+        })
+        self.assertEqual(details, ["Extra usage: 0.66 / 20.00 USD"])
+
+    def test_extra_usage_prefers_explicit_spend_block(self):
+        """Live payload shape: ``spend`` carries amount_minor + exponent."""
+        details = self._extra_details({
+            "five_hour": {"utilization": 7.0, "resets_at": "2026-11-29T08:00:00Z"},
+            "extra_usage": {
+                "is_enabled": True,
+                "monthly_limit": 2000,
+                "used_credits": 66.0,
+                "currency": "USD",
+                "decimal_places": 2,
+            },
+            "spend": {
+                "used": {"amount_minor": 66, "currency": "USD", "exponent": 2},
+                "limit": {"amount_minor": 2000, "currency": "USD", "exponent": 2},
+            },
+        })
+        self.assertEqual(details, ["Extra usage: 0.66 / 20.00 USD"])
+
     def test_api_key_is_rejected_before_network(self):
         import quota_providers.builtin as builtin
 
