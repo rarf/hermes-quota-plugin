@@ -612,6 +612,51 @@ def _anthropic_usage_payload() -> tuple[Optional[dict[str, Any]], Optional[str]]
     return _request_anthropic_usage(token)
 
 
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _minor_to_major(money: Any) -> Optional[float]:
+    """``{"amount_minor": 66, "exponent": 2}`` -> ``0.66``."""
+    if not isinstance(money, dict):
+        return None
+    amount, exponent = money.get("amount_minor"), money.get("exponent")
+    if not _is_number(amount) or not isinstance(exponent, int) or isinstance(exponent, bool):
+        return None
+    return amount / (10 ** exponent)
+
+
+def _anthropic_extra_usage_amounts(
+    payload: dict[str, Any], extra: dict[str, Any]
+) -> Optional[tuple[float, float, str]]:
+    """Extra-usage spend and cap in major currency units (e.g. dollars).
+
+    ``extra_usage.used_credits`` / ``monthly_limit`` are minor units (cents):
+    the same payload reports ``decimal_places: 2`` next to them, and its
+    ``spend`` block states ``amount_minor`` + ``exponent`` explicitly
+    (``used_credits: 66`` == ``spend.used.amount_minor: 66`` == $0.66).
+    Prefer the explicit ``spend`` block, then ``decimal_places``; a payload
+    carrying neither keeps the legacy as-is reading.
+    """
+    currency = extra.get("currency") or "USD"
+    spend = payload.get("spend")
+    if isinstance(spend, dict):
+        used = _minor_to_major(spend.get("used"))
+        limit = _minor_to_major(spend.get("limit"))
+        if used is not None and limit is not None:
+            spent_currency = (spend.get("used") or {}).get("currency") or currency
+            return used, limit, spent_currency
+    used, monthly = extra.get("used_credits"), extra.get("monthly_limit")
+    if not (_is_number(used) and _is_number(monthly)):
+        return None
+    assert isinstance(used, (int, float)) and isinstance(monthly, (int, float))
+    places = extra.get("decimal_places")
+    if isinstance(places, int) and not isinstance(places, bool) and 0 <= places <= 6:
+        scale = 10 ** places
+        return used / scale, monthly / scale, currency
+    return float(used), float(monthly), currency
+
+
 def _parse_anthropic_usage(payload: dict[str, Any]) -> tuple[list[QuotaWindow], list[str]]:
     windows: list[QuotaWindow] = []
     seen: set[str] = set()
@@ -658,15 +703,9 @@ def _parse_anthropic_usage(payload: dict[str, Any]) -> tuple[list[QuotaWindow], 
     details: list[str] = []
     extra = payload.get("extra_usage")
     if isinstance(extra, dict) and extra.get("is_enabled"):
-        used = extra.get("used_credits")
-        monthly = extra.get("monthly_limit")
-        currency = extra.get("currency") or "USD"
-        if (
-            isinstance(used, (int, float))
-            and not isinstance(used, bool)
-            and isinstance(monthly, (int, float))
-            and not isinstance(monthly, bool)
-        ):
+        amounts = _anthropic_extra_usage_amounts(payload, extra)
+        if amounts is not None:
+            used, monthly, currency = amounts
             details.append(f"Extra usage: {used:.2f} / {monthly:.2f} {currency}")
     if (windows or details) and isinstance(payload, _ObservedAnthropicPayload):
         import time
