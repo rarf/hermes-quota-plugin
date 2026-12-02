@@ -17,6 +17,7 @@
 | `cursor` | `cursor-agent` login (macOS keychain or `auth.json`) | Read-only credential use; Included and API billing-cycle percents; personal on-demand cap as a window, personal/team pools as details. If the session expires, run `cursor-agent login`; the plugin never exchanges refresh tokens or writes to Cursor's credential store. |
 | `minimax` | Subscription Key **or** OAuth (`minimax-oauth`) | Token Plan 5h + Weekly windows per model; pay-as-you-go keys show `no-subscription`. Subscription Keys from both MiniMax platforms work: the CN hosts (`minimaxi.com`) are tried after the international ones when a host rejects the key as "invalid api key". The `video` model bucket is **opt-in** (default off — low tiers don't include video, so the entry reports a meaningless 100%). Enable with `hermes config set plugins.entries.quota.settings.minimaxVideoEnabled true` or `HERMES_QUOTA_MINIMAX_VIDEO_ENABLED=1`. |
 | `ollama` | `OLLAMA_API_KEY` (`sk-…`, from ollama.com/settings) | Ollama Cloud, from `GET /api/balance` (included allowance + balance, the reset period, purchased credit) and `GET /api/usage?range=30d` (spend, requests, tokens); `POST /api/me` supplies the plan label. The **Included credits** bar is the share drawn from the plan allowance, and the reset is the provider's own `period.until`. **Account balance** is the purchased wallet, which is separate money. See below. |
+| `kiro` | Hermes credential pool `kiro` (`hermes auth add kiro`), read through Hermes' own reader (read-only, profile-aware, in `priority` order). The plugin opens no credential file and never runs `kiro-cli` | Monthly credit window and plan from `getUsageLimits` (`codewhisperer.us-east-1.amazonaws.com`, or `q.<api_region>.amazonaws.com` for other regions). The request must carry `User-Agent` and `x-amz-user-agent` = `aws-sdk-python/1.0 KiroIDE-<version>-hermes`; without them (or with an outdated version) the endpoint answers 403 "bearer token invalid". `<version>` comes from `KIRO_IDE_VERSION`, else the public Kiro release metadata (cached 24 h), else a pinned default. Only Google/GitHub sign-in is verified live; IAM Identity Center and Builder ID follow `kiro-provider`'s behaviour but are untested. See [Kiro](#kiro). |
 | `grok` | Hermes `xai-oauth` bearer, then browser cookies | **Opt-in**, disabled by default. Reuses the Hermes xAI OAuth access token for the billing endpoint when present, then falls back to `grok_session.json`, Firefox, and Chromium-family cookies. Windows DPAPI/AES-GCM cookie decryption is supported; the xAI API exposes no plan or account name, so the card shows neither. |
 
 Each fetcher is **fail-open**: a broken provider shows `unavailable (<reason>)`
@@ -93,6 +94,39 @@ wrapper is unwrapped before parse), or Linux's
 with Antigravity's installed-app OAuth client identity, then calls Google's
 quota service using the spoofed `User-Agent: antigravity/2.8.0 windows/amd64`.
 Credential stores are read-only; refreshed tokens stay in memory.
+
+### Kiro
+
+Kiro credit quota is read from the Hermes credential pool for provider `kiro`
+(what the `kiro-provider` plugin writes with `hermes auth add kiro`), through
+`hermes_cli.auth.read_credential_pool`: read-only and profile-aware. The plugin
+opens no credential file itself and never executes `kiro-cli`. If Hermes is not
+importable or the pool has no rows, the card shows `no-credentials`.
+
+- Rows are used in `priority` order. Rows Hermes marked `last_status: dead`
+  (refresh token rejected) are skipped and never refreshed; when every row is
+  dead the card shows `auth-failed` with a hint to run `hermes auth add kiro`.
+- The pool token lasts about an hour. When it is expired or within 300 s of
+  expiry the plugin asks Hermes to renew it
+  (`load_pool("kiro").try_refresh_matching`, serialized by Hermes). It never
+  calls a Kiro refresh endpoint and never copies the refresh token. If Hermes
+  cannot renew it the card shows `token-expired`.
+- Region: the row's region is mapped to an API region the way `kiro-provider`
+  does: `eu-central-1` and the listed `eu-*` regions map to `eu-central-1`; the
+  listed `us-*` and `ap-*` regions map to `us-east-1`. `us-east-1` uses
+  `codewhisperer.us-east-1.amazonaws.com`, `eu-central-1` uses
+  `q.eu-central-1.amazonaws.com`. A missing or unlisted region means
+  `us-east-1`.
+- Google/GitHub rows send their `profile_arn`. Builder ID rows send none. IAM
+  Identity Center rows may have none in the pool (`kiro-provider` discovers it
+  at runtime and keeps it in memory), so the request goes out without
+  `profileArn`; the plugin makes no discovery call.
+- The request identifies as the Kiro IDE (`User-Agent: aws-sdk-python/1.0
+  KiroIDE-<version>-hermes`), which the endpoint requires.
+
+**Verification status:** only Google/GitHub sign-in is verified against the live
+service. IAM Identity Center and Builder ID follow `kiro-provider`'s behaviour
+but are untested.
 
 ### DeepSeek
 
