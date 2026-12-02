@@ -14,6 +14,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 PLUGIN_JS = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -126,6 +127,48 @@ class ZaiIconStaticTests(unittest.TestCase):
         # under `node --check` and must never appear.
         self.assertNotIn("=> <", self.source)
         self.assertNotIn("</", self.source.replace("</path>", "").replace("</svg>", ""))
+
+
+class KiroIconTests(unittest.TestCase):
+    """The Kiro ghost is an inline, theme-driven SVG; "KI" stays the text fallback."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.source = _plugin_source()
+
+    def test_kiro_svg_entry_is_one_inline_evenodd_path(self):
+        entry = _provider_svgs_entry(self.source, "kiro")
+        self.assertIn('viewBox: "40 40 176 176"', entry)
+        self.assertEqual(["path"], re.findall(r"<(\w+)", entry))
+        self.assertIn('fill-rule="evenodd"', entry)
+        self.assertNotIn("fill=", entry.replace('fill-rule=', ''))
+        lowered = entry.lower()
+        for banned in ("http://", "https://", "url(", "<image", "xlink:href", "base64"):
+            self.assertNotIn(banned, lowered)
+
+    def test_kiro_meta_keeps_the_monogram_fallback(self):
+        self.assertEqual(("Kiro", "KI"), _provider_meta_line(self.source, "kiro"))
+
+    def test_provider_badge_renders_the_svg_not_the_monogram(self):
+        from widget_harness import nodes, render, text
+
+        for pid in ("kiro", "kiro:work"):
+            with self.subTest(pid=pid):
+                tree = render(component="badge", id=pid)
+                svgs = [n for n in nodes(tree) if n.get("type") == "svg"]
+                self.assertEqual(1, len(svgs))
+                props = svgs[0]["props"]
+                self.assertEqual("40 40 176 176", props["viewBox"])
+                self.assertEqual("currentColor", props["fill"])
+                self.assertIn("evenodd", props["dangerouslySetInnerHTML"]["__html"])
+                self.assertNotIn("KI", text(tree))
+
+    def test_provider_without_an_svg_still_gets_a_text_badge(self):
+        from widget_harness import nodes, render
+
+        tree = render(component="badge", id="nosuchprovider")
+        self.assertEqual("NO", tree["props"]["children"])
+        self.assertEqual([], [n for n in nodes(tree) if n.get("type") == "svg"])
 
 
 if __name__ == "__main__":

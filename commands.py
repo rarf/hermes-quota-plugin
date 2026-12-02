@@ -63,6 +63,7 @@ _PROVIDER_NAMES = {
     "antigravity": "Antigravity",
     "minimax": "MiniMax",
     "ollama": "Ollama",
+    "kiro": "Kiro",
 }
 
 # Words a user actually types for a provider. Only used to resolve a

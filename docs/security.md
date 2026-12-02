@@ -7,6 +7,7 @@
   listed `.credentials.json`, used for one usage request, and never cached,
   logged, or written back. Only the account `id`/`label`, its windows and
   machine-readable reasons reach the cache — never a token or a filesystem path.
+- Kiro reads the Hermes `kiro` credential pool through Hermes' own read-only reader; the plugin opens no credential file and never runs `kiro-cli`. An expiring token is renewed by Hermes, never by the plugin, and the refresh token is never copied. The usage request is sent to Kiro with a Kiro-IDE `User-Agent`, which the endpoint requires; the current Kiro IDE version for that header is read (and cached for 24 h) from Kiro's public release metadata on `prod.download.desktop.kiro.dev`, a request that carries no credentials. Only Google/GitHub sign-in is verified live; see [Providers](providers.md#kiro).
 - Missing credentials produce an explicit `unavailable` state — no fake zeros.
 - The plugin does not request permission to override built-in Hermes tools.
 
