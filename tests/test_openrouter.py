@@ -136,6 +136,27 @@ class OpenRouterTests(unittest.TestCase):
         for secret in ("FAKE_A", "FAKE_B", "PRIVATE_HASH", "private@example.invalid"):
             self.assertNotIn(secret, text)
 
+    def test_wallet_is_also_reported_as_account_balance(self):
+        def get(url, key):
+            if url.endswith("/credits"):
+                return {"data": {"total_credits": 20, "total_usage": 12}}, None
+            return {"data": {"limit": 10, "limit_remaining": 9, "usage": 1}}, None
+        result, _ = self.fetch(get)
+        self.assertEqual(
+            [dataclasses.asdict(b) for b in result.account_balances],
+            [{"currency": "USD", "total_balance": "8.00",
+              "granted_balance": None, "topped_up_balance": None}],
+        )
+
+    def test_wallet_failure_leaves_no_account_balance(self):
+        def get(url, key):
+            if url.endswith("/credits"):
+                return None, "http-403"
+            return {"data": {"limit": 10, "limit_remaining": 9, "usage": 1}}, None
+        result, _ = self.fetch(get)
+        self.assertEqual(result.account_balances, [])
+        self.assertIn("Account credits unavailable via Key 1 (native) (http-403)", result.details)
+
     def test_duplicates_are_not_queried_twice(self):
         mod = self.module()
         modules = self.native_modules(pool=[{"access_token": "FAKE_A"}, {"access_token": "FAKE_B"}, {"access_token": "FAKE_B"}])
