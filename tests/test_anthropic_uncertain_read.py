@@ -102,7 +102,10 @@ class AnthropicUncertainReadTests(unittest.TestCase):
                         path.replace(target)
                         targets.append(target)
                         if kind == 'symlink':
-                            path.symlink_to(target)
+                            try:
+                                path.symlink_to(target)
+                            except OSError:  # Windows without admin rights or Developer Mode
+                                self.skipTest('cannot create a symlink here')
                         elif kind == 'directory':
                             path.mkdir()
                         else:

@@ -17,6 +17,17 @@ store = load("quota_monitor.store")
 
 ENABLED = "plugins:\n  entries:\n    quota:\n      settings:\n        monitorEnabled: true\n"
 
+# Windows has no POSIX permission bits: stat() reports 0o666/0o444 whatever
+# chmod was asked for, so the mode assertions only mean something elsewhere.
+POSIX_MODES = os.name != "nt"
+
+
+def symlink_or_skip(test, link, target):
+    try:
+        link.symlink_to(target)
+    except OSError:  # Windows without admin rights or Developer Mode
+        test.skipTest("cannot create a symlink here")
+
 
 class StoreSafetyTests(unittest.TestCase):
     def setUp(self):
@@ -32,8 +43,9 @@ class StoreSafetyTests(unittest.TestCase):
     def test_new_database_is_private_and_parent_is_not_world_writable(self):
         store.kv_set("k", 1, db=self.db)
         self.assertTrue(self.db.exists())
-        self.assertEqual(self.db.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(self.db.parent.stat().st_mode & 0o777 & 0o022, 0)
+        if POSIX_MODES:
+            self.assertEqual(self.db.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(self.db.parent.stat().st_mode & 0o777 & 0o022, 0)
 
     def test_arbitrary_database_paths_cannot_escape_active_profile(self):
         sibling = self.home.homes["work"] / store.DB_NAME
@@ -56,7 +68,7 @@ class StoreSafetyTests(unittest.TestCase):
         target = Path(self.tmp.name) / "target.db"
         sqlite3.connect(str(target)).close()
         before = target.read_bytes()
-        self.db.symlink_to(target)
+        symlink_or_skip(self, self.db, target)
         with self.assertRaises(sqlite3.Error):
             store.kv_set("k", 1, db=self.db)
         self.assertEqual(target.read_bytes(), before)
@@ -70,11 +82,12 @@ class StoreSafetyTests(unittest.TestCase):
         wal = Path(str(self.db) + "-wal")
         if wal.exists():
             wal.unlink()
-        wal.symlink_to(outside)
+        symlink_or_skip(self, wal, outside)
         # Opening/using the DB must refuse the hostile sidecar, not chmod through it.
         with self.assertRaises(sqlite3.Error):
             store.kv_set("k", 2, db=self.db)
-        self.assertEqual(outside.stat().st_mode & 0o777, 0o644)
+        if POSIX_MODES:
+            self.assertEqual(outside.stat().st_mode & 0o777, 0o644)
 
     def test_concurrent_writer_and_reader_do_not_lock_or_leak_permissions(self):
         errors = []
@@ -102,7 +115,8 @@ class StoreSafetyTests(unittest.TestCase):
         for t in threads:
             t.join(20)
         self.assertEqual(errors, [])
-        self.assertEqual(self.db.stat().st_mode & 0o777, 0o600)
+        if POSIX_MODES:
+            self.assertEqual(self.db.stat().st_mode & 0o777, 0o600)
 
 
 if __name__ == "__main__":

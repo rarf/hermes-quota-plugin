@@ -58,6 +58,16 @@ def record(label, windows=None, details=None, plan=None, reason=None, **extra):
     return out
 
 
+def zoneinfo_or_skip(test, key):
+    """ZoneInfo, or skip when this Python has no IANA database (Windows without tzdata)."""
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    try:
+        ZoneInfo(key)
+    except ZoneInfoNotFoundError:
+        test.skipTest("no IANA time zone database (pip install tzdata)")
+    return ZoneInfo
+
+
 class QuotaLayoutTests(unittest.TestCase):
     def cache(self, providers):
         return {"fetched_at": "2030-01-01T00:00:00+00:00", "providers": providers}
@@ -218,7 +228,7 @@ class QuotaLayoutTests(unittest.TestCase):
 
     def test_special_reset_uses_the_configured_zone_not_the_process_zone(self):
         from datetime import datetime
-        from zoneinfo import ZoneInfo
+        ZoneInfo = zoneinfo_or_skip(self, "Asia/Tokyo")
         cmd, _plugin = _modules()
         cache = self.cache({"openai-codex": record("openai-codex", [window()])})
         cache["codex_special_reset"] = self.special()
@@ -233,7 +243,7 @@ class QuotaLayoutTests(unittest.TestCase):
 
     def test_special_reset_prefers_the_scheduled_estimate_over_the_post_time(self):
         from datetime import datetime
-        from zoneinfo import ZoneInfo
+        ZoneInfo = zoneinfo_or_skip(self, "Europe/Lisbon")
         cmd, _plugin = _modules()
         cache = self.cache({"openai-codex": record("openai-codex", [window()])})
         entry = self.special()
