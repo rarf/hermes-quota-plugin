@@ -2,10 +2,12 @@
 import concurrent.futures
 import json
 import multiprocessing
+import os
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 from quota_providers import builtin as b
@@ -51,13 +53,42 @@ def load_worker(directory, result, ready):
     result.put(b._load_shared_payload('synthetic'))
 
 
+def symlink_or_skip(test, link, target):
+    try:
+        link.symlink_to(target)
+    except OSError:  # Windows without admin rights or Developer Mode
+        test.skipTest('cannot create a symlink here')
+
+
+@contextmanager
+def hold_state_lock(path):
+    """Hold the shared-state lock from a second handle, as another process would."""
+    with open(path, 'wb') as lock:
+        try:
+            import fcntl
+        except ImportError:  # Windows: the same byte-range lock _anthropic_state_lock takes
+            import msvcrt
+            lock.write(b'\0')
+            lock.flush()
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            try:
+                yield
+            finally:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+
 class SharedConcurrencyTests(unittest.TestCase):
     def test_platform_without_nofollow_still_rejects_symlink(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)/'state'
             target = Path(directory)/'target'
             target.write_text('{}')
-            path.symlink_to(target)
+            symlink_or_skip(self, path, target)
             with mock.patch.object(b.os, 'O_NOFOLLOW', 0):
                 with self.assertRaises((OSError, ValueError)):
                     b._read_anthropic_state(str(path))
@@ -101,7 +132,8 @@ class SharedConcurrencyTests(unittest.TestCase):
                 self.assertIn(detail, rendered)
 
     def test_shared_fifo_read_is_nonblocking(self):
-        import os
+        if not hasattr(os, 'mkfifo'):
+            self.skipTest('no mkfifo on this platform')
         ctx = multiprocessing.get_context('spawn')
         with tempfile.TemporaryDirectory() as directory:
             os.mkfifo(Path(directory)/b._ANTHROPIC_SHARED_FILENAME)
@@ -125,7 +157,7 @@ class SharedConcurrencyTests(unittest.TestCase):
             target = Path(directory)/'target'
             body = json.dumps({b._backoff_key('synthetic'): {'at': time.time(), 'payload': PAYLOAD}})
             target.write_text(body)
-            share.symlink_to(target)
+            symlink_or_skip(self, share, target)
             with mock.patch.object(b, '_backoff_state_path', return_value=str(Path(directory)/'backoff.json')):
                 self.assertIsNone(b._load_shared_payload('synthetic'))
                 share.unlink()
@@ -141,11 +173,9 @@ class SharedConcurrencyTests(unittest.TestCase):
             self.assertIn(b._backoff_key('synthetic'), json.loads(share.read_text()))
 
     def test_persistence_wait_uses_request_deadline(self):
-        import fcntl
         with tempfile.TemporaryDirectory() as directory:
             with mock.patch.object(b, '_backoff_state_path', return_value=str(Path(directory)/'backoff.json')):
-                with open(b._shared_payload_path()+'.lock', 'w') as lock:
-                    fcntl.flock(lock, fcntl.LOCK_EX)
+                with hold_state_lock(b._shared_payload_path()+'.lock'):
                     with mock.patch.object(b, 'urlopen_no_redirect', return_value=Response()):
                         start = time.monotonic()
                         b._request_anthropic_usage('synthetic', timeout=.08)

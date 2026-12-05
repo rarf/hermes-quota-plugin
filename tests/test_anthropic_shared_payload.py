@@ -160,7 +160,7 @@ class SharedStateHomeTests(unittest.TestCase):
         fake.get_default_hermes_root.return_value = Path("/h/root")
         fake.get_hermes_home.return_value = Path("/h/root/profiles/work")
         with mock.patch.dict(sys.modules, {"hermes_constants": fake}):
-            self.assertEqual(builtin._shared_state_home(), "/h/root")
+            self.assertEqual(builtin._shared_state_home(), str(Path("/h/root")))
             self.assertEqual(
                 builtin._backoff_state_path(),
                 str(Path("/h/root") / builtin._ANTHROPIC_BACKOFF_FILENAME),
@@ -170,7 +170,7 @@ class SharedStateHomeTests(unittest.TestCase):
         fake = mock.MagicMock(spec=["get_hermes_home"])
         fake.get_hermes_home.return_value = Path("/h/root/profiles/work")
         with mock.patch.dict(sys.modules, {"hermes_constants": fake}):
-            self.assertEqual(builtin._shared_state_home(), "/h/root/profiles/work")
+            self.assertEqual(builtin._shared_state_home(), str(Path("/h/root/profiles/work")))
 
 
 if __name__ == "__main__":

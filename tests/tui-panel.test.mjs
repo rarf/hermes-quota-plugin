@@ -492,7 +492,8 @@ test('the display preference is owner-only, atomic and never trusts junk', async
     assert.deepEqual(await readPrefs(dir), { selected: null, autoOpen: true });
     assert.deepEqual(await writePrefs({ selected: 'anthropic:work', autoOpen: true }, dir),
       { selected: 'anthropic:work', autoOpen: true });
-    assert.equal((await stat(prefsPath(dir))).mode & 0o777, 0o600);
+    // Windows has no POSIX permission bits to check.
+    if (process.platform !== 'win32') assert.equal((await stat(prefsPath(dir))).mode & 0o777, 0o600);
     assert.deepEqual(JSON.parse(await readFile(prefsPath(dir), 'utf8')),
       { version: 1, selected: 'anthropic:work', autoOpen: true });
     assert.deepEqual(await readPrefs(dir), { selected: 'anthropic:work', autoOpen: true });
