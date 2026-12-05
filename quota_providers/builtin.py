@@ -1311,7 +1311,8 @@ def _parse_codex_payload(payload: dict) -> QuotaResult:
     rate_limit = payload.get("rate_limit")
     if not isinstance(rate_limit, dict):
         rate_limit = {}
-    duration_labels = {18_000: "Session", 604_800: "Weekly"}
+    # Free plans get a single 30-day primary window; never call that a Session.
+    duration_labels = {18_000: "Session", 604_800: "Weekly", 2_592_000: "Monthly"}
     for key, fallback in (("primary_window", "Session"), ("secondary_window", "Weekly")):
         raw_window = rate_limit.get(key)
         raw_window = raw_window if isinstance(raw_window, dict) else {}

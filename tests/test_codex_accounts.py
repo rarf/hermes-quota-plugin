@@ -129,6 +129,15 @@ class CodexAccountsTests(unittest.TestCase):
         result = builtin._parse_codex_payload(raw)
         self.assertEqual([window.label for window in result.windows], ['Weekly', 'Session'])
 
+    def test_free_plan_thirty_day_window_is_labeled_monthly(self):
+        # Free accounts get a single 30-day primary window and no secondary one.
+        raw = {'plan_type': 'free', 'rate_limit': {
+            'primary_window': {'used_percent': 0, 'limit_window_seconds': 2592000,
+                               'reset_after_seconds': 2592000},
+            'secondary_window': None}}
+        result = builtin._parse_codex_payload(raw)
+        self.assertEqual([window.label for window in result.windows], ['Monthly'])
+
     def test_saved_labels_follow_best_priority_even_with_replacement_token(self):
         rows = [
             {'access_token': token('a'), 'priority': 9, 'label': 'Later alias'},
