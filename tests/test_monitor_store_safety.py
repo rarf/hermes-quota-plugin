@@ -76,6 +76,28 @@ class StoreSafetyTests(unittest.TestCase):
             store.kv_set("k", 2, db=self.db)
         self.assertEqual(outside.stat().st_mode & 0o777, 0o644)
 
+    def test_store_works_without_fchmod_or_nofollow_chmod(self):
+        # Windows before Python 3.13: os.fchmod is missing, and
+        # chmod(follow_symlinks=False) raises NotImplementedError (not OSError).
+        real_chmod = os.chmod
+        real_fchmod = getattr(os, "fchmod", None)
+
+        def chmod(path, mode, *, follow_symlinks=True):
+            if not follow_symlinks:
+                raise NotImplementedError("chmod: follow_symlinks unavailable on this platform")
+            return real_chmod(path, mode)
+
+        if real_fchmod is not None:
+            del os.fchmod
+        try:
+            with mock.patch.object(store.os, "chmod", chmod):
+                store.kv_set("k", 1, db=self.db)
+                store.kv_set("k", 2, db=self.db)
+                self.assertEqual(store.kv_get("k", db=self.db), 2)
+        finally:
+            if real_fchmod is not None:
+                os.fchmod = real_fchmod
+
     def test_concurrent_writer_and_reader_do_not_lock_or_leak_permissions(self):
         errors = []
 
