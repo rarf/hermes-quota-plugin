@@ -71,7 +71,10 @@ def _secure_private_file(path: Path, create: bool) -> None:
         flags |= os.O_CREAT
     fd = os.open(str(path), flags, 0o600)
     try:
-        os.fchmod(fd, 0o600)
+        # Windows has os.fchmod only from Python 3.13, and there chmod can only
+        # toggle the read-only flag anyway, so skipping it loses nothing.
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
     finally:
         os.close(fd)
 
@@ -105,7 +108,7 @@ def rw(path: Optional[Path] = None, create: bool = True) -> Iterator[sqlite3.Con
             try:
                 if side.exists() and not side.is_symlink():
                     os.chmod(str(side), 0o600, follow_symlinks=False)
-            except OSError:
+            except (OSError, NotImplementedError):  # no nofollow chmod: Windows < 3.13
                 pass
         with conn:
             if create:
@@ -116,7 +119,7 @@ def rw(path: Optional[Path] = None, create: bool = True) -> Iterator[sqlite3.Con
         conn.close()
         try:
             os.chmod(str(path), 0o600, follow_symlinks=False)
-        except OSError:
+        except (OSError, NotImplementedError):  # no nofollow chmod: Windows < 3.13
             pass
 
 
