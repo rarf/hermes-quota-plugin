@@ -438,9 +438,58 @@ def _antigravity_enabled() -> bool:
     return False
 
 
+def _native_usage_reader_path() -> Optional[str]:
+    """Return the sibling antigravity-oauth usage.py path when present, else None."""
+    plugins_dir = _os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.realpath(__file__))))
+    reader = _os.path.join(plugins_dir, "antigravity-oauth", "usage.py")
+    if _os.path.islink(reader) or not _os.path.isfile(reader):
+        return None
+    return reader
+
+
+def _fetch_antigravity_native_reader(reader_path: str) -> QuotaResult:
+    """Query the sibling antigravity-oauth plugin's zero-model-turn usage reader.
+
+    Fails closed when present so Quota does not fall back to reading legacy token files
+    when the installation delegates login ownership to agy.
+    """
+    code = (
+        "import json, sys; sys.path.insert(0, sys.argv[1]); "
+        "from usage import fetch_usage_report; "
+        "r = fetch_usage_report(); "
+        "print(json.dumps([(w.label, w.used_percent, w.reset_at.isoformat() if w.reset_at else None) "
+        "for w in r.windows] if r else []))"
+    )
+    try:
+        run = subprocess.run(
+            [sys.executable, "-I", "-c", code, _os.path.dirname(reader_path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+        parsed = json.loads(run.stdout)
+        if not isinstance(parsed, list):
+            return build_unavailable(_PROVIDER_ID, "native-usage-unavailable")
+        windows = [
+            QuotaWindow(label=str(name), used_percent=float(used), reset_at=reset_at)
+            for name, used, reset_at in parsed
+        ]
+        if windows:
+            return QuotaResult(label=_PROVIDER_ID, windows=windows)
+    except (OSError, subprocess.SubprocessError, TypeError, ValueError):
+        pass
+    return build_unavailable(_PROVIDER_ID, "native-usage-unavailable")
+
+
 def _fetch_antigravity_optin() -> QuotaResult:
     if not _antigravity_enabled():
         return build_unavailable(_PROVIDER_ID, "opt-in-disabled")
+    reader = _native_usage_reader_path()
+    if reader is not None:
+        return _fetch_antigravity_native_reader(reader)
     return fetch_antigravity_quota()
 
 

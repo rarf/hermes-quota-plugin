@@ -481,6 +481,51 @@ class RegistrationTests(unittest.TestCase):
             if re.search(r"(?<!url)(?<!urllib\.)\bopen\(", line):
                 self.assertRegex(line, r"[\"']r[b]?[\"']", f"non-read open(): {line.strip()}")
 
+    def test_native_reader_returns_windows_without_legacy_fallback(self):
+        sample = json.dumps([["Gemini 5h", 12.5, "2026-12-05T18:00:00+00:00"], ["Gemini 7d", 25.0, None]])
+        proc = mock.Mock(stdout=sample)
+        with (
+            mock.patch.object(mod, "_antigravity_enabled", return_value=True),
+            mock.patch.object(mod, "_native_usage_reader_path", return_value="/fake/plugins/antigravity-oauth/usage.py"),
+            mock.patch.object(mod.subprocess, "run", return_value=proc) as run_mock,
+            mock.patch.object(mod, "fetch_antigravity_quota") as legacy_mock,
+        ):
+            res = mod._fetch_antigravity_optin()
+        self.assertIsNone(res.unavailable_reason)
+        self.assertEqual(len(res.windows), 2)
+        self.assertEqual(res.windows[0].label, "Gemini 5h")
+        self.assertEqual(res.windows[0].used_percent, 12.5)
+        self.assertEqual(res.windows[0].reset_at, "2026-12-05T18:00:00+00:00")
+        self.assertEqual(res.windows[1].label, "Gemini 7d")
+        self.assertEqual(res.windows[1].used_percent, 25.0)
+        legacy_mock.assert_not_called()
+        cmd = run_mock.call_args.args[0]
+        self.assertEqual(cmd[1], "-I")
+        self.assertEqual(cmd[-1], "/fake/plugins/antigravity-oauth")
+
+    def test_native_reader_fails_closed_without_legacy_fallback(self):
+        with (
+            mock.patch.object(mod, "_antigravity_enabled", return_value=True),
+            mock.patch.object(mod, "_native_usage_reader_path", return_value="/fake/plugins/antigravity-oauth/usage.py"),
+            mock.patch.object(mod.subprocess, "run", side_effect=OSError("boom")),
+            mock.patch.object(mod, "fetch_antigravity_quota") as legacy_mock,
+        ):
+            res = mod._fetch_antigravity_optin()
+        self.assertEqual(res.unavailable_reason, "native-usage-unavailable")
+        self.assertEqual(res.windows, [])
+        legacy_mock.assert_not_called()
+
+    def test_absent_native_reader_uses_standard_fetcher(self):
+        expected = mod.QuotaResult(label=mod._PROVIDER_ID, windows=[])
+        with (
+            mock.patch.object(mod, "_antigravity_enabled", return_value=True),
+            mock.patch.object(mod, "_native_usage_reader_path", return_value=None),
+            mock.patch.object(mod, "fetch_antigravity_quota", return_value=expected) as legacy_mock,
+        ):
+            res = mod._fetch_antigravity_optin()
+        self.assertIs(res, expected)
+        legacy_mock.assert_called_once_with()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
