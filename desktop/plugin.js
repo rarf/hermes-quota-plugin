@@ -1480,8 +1480,12 @@ function providerEntries(providers) {
 // Backend account order is validated saved priority, already deduplicated.
 // Keep expanded entries for the pane, but only one representative per provider
 // in the status bar. This is display selection, never runtime routing.
+// Account-wide Codex windows; per-model ones ("Spark · 5h") stay in the pane.
+// Free plans have a single 30-day "Monthly" window.
+const CODEX_SUMMARY_WINDOWS = ["Session", "Weekly", "Monthly"];
+
 function codexRemaining(account) {
-	const windows = asWindowList(account?.windows).filter((w) => ["Session", "Weekly"].includes(w.label));
+	const windows = asWindowList(account?.windows).filter((w) => CODEX_SUMMARY_WINDOWS.includes(w.label));
 	if (account?.unavailable_reason || !windows.length || windows.some((w) => typeof w.used_percent !== "number" || !Number.isFinite(w.used_percent))) return null;
 	return Math.max(0, Math.min(...windows.map((w) => 100 - w.used_percent)));
 }
@@ -1542,7 +1546,7 @@ function codexAccountsTip(provider, special) {
 		lines.push(`${marker} ${account.account_label || tr("accountN", index + 1)}${planText} · ${value}${provider.display_stale ? ` · ${tr("stale")}` : ""}${error}`);
 		// Keep historical/model-specific details in the pane, not in this summary.
 		if (provider.display_stale || account.unavailable_reason) continue;
-		const windows = asWindowList(account.windows).filter((w) => ["Session", "Weekly"].includes(w.label));
+		const windows = asWindowList(account.windows).filter((w) => CODEX_SUMMARY_WINDOWS.includes(w.label));
 		for (const w of windows) {
 			const r = codexRemaining({ windows: [w] });
 			const value = r > 0 ? tr("valueLeft", codexValue(r)) : codexValue(r);

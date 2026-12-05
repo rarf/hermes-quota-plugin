@@ -74,6 +74,16 @@ class CodexStaleWidgetTests(unittest.TestCase):
             self.assertEqual(values(tree)[0]['children'], expected)
             self.assertEqual(values(tree)[0]['style']['textDecoration'], 'line-through')
 
+    def test_free_plan_monthly_window_is_shown_not_unknown(self):
+        # Codex Free reports one 30-day window, labeled "Monthly" by the backend.
+        provider = {'windows': [{'label': 'Monthly', 'used_percent': 25}]}
+        for mode in ('all', 'worst'):
+            with self.subTest(mode=mode):
+                tree = render(component='status', statusMode=mode, data=payload(provider))
+                self.assertIn('OpenAI Codex 75%', text(tree))
+                self.assertNotIn('unknown', text(tree))
+                self.assertIn('Monthly', tooltip_text(tree))
+
     def test_stale_codex_does_not_participate_in_worst_percentage_ranking(self):
         data = payload(account(99), age=1000)
         data['providers']['anthropic'] = {'windows': [
