@@ -1043,7 +1043,11 @@ function formatAgeSeconds(seconds) {
 
 const QUOTA_QUERY_KEY = ["quota", "widget"];
 const SNAPSHOT_KEY = "lastPayload";
-const CLI_TIMEOUT_MS = 15_000;
+// Every call spawns a full `hermes` CLI through the gateway: the deadline has
+// to cover Hermes start-up (14-20 s on Windows with Defender scanning) plus,
+// for `quota refresh`, the backend sweep budget (REFRESH_BUDGET_S, 20 s).
+// The gateway itself allows cli.exec 240 s.
+const CLI_TIMEOUT_MS = 60_000;
 const _refreshInFlight = new Set();
 
 function normalizeQuotaScope(owner) {
@@ -3093,7 +3097,7 @@ function asObject(value) {
 // ---- data ----
 
 const MONITOR_QUERY_KEY = ["quota", "monitor"];
-const MONITOR_TIMEOUT_MS = 30_000;
+const MONITOR_TIMEOUT_MS = 60_000;
 
 function monitorQueryKey(scope, kind) {
 	return [...MONITOR_QUERY_KEY, kind, scope ? scope.connectionId : null, scope ? scope.profile : null];
