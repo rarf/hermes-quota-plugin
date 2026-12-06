@@ -46,8 +46,11 @@ command and parses stdout. It never opens, parses or logs the CLI's token store.
 
 **The percentages are fractions of 1, not percents.** The CLI's own text mode
 renders `0.12676` as `12.7% used`, so the value is multiplied by 100. A unit
-test pins that exact pair, so a change of convention upstream fails a test
-rather than silently under-reporting usage by 100x.
+test pins that observed pair, which protects the `*100` conversion from a local
+regression. It does **not** detect the vendor changing the field's scale: a
+re-scaled live value would still satisfy a static offline fixture. If a card
+ever disagrees with the console, compare `bl usage token-plan` against
+`bl usage token-plan --output json` again.
 
 **Which windows appear depends on the plan.** Windows are discovered from the
 payload's field prefixes rather than a hardcoded list, so a window added later

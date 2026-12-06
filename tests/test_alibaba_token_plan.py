@@ -282,6 +282,124 @@ class FailOpenTests(unittest.TestCase):
         self.assertEqual(_fetch(stdout=huge).unavailable_reason, "bad-json")
 
 
+def _fetch_direct(payload="", stderr="", executable="/opt/bin/bl") -> QuotaResult:
+    """Call the module-level fetcher directly, bypassing the registry wrapper."""
+    with mock.patch.object(mod, "resolve_cli", return_value=executable), \
+            mock.patch.object(mod, "run_cli", return_value=(payload, stderr, None)):
+        # `register` types the decorated symbol as Callable[[], object].
+        return mod.fetch_alibaba_token_plan_quota()  # type: ignore[return-value]
+
+
+class DirectCallZeroRaiseTests(unittest.TestCase):
+    """"Never raises" must also hold for the directly imported fetcher.
+
+    ``register`` stores a guarded wrapper in ``PROVIDER_FETCHERS`` but returns
+    the *original* function, so the module-level name is a separate entry point
+    — and it is the one ``docs/add-provider.md`` tells you to call when
+    verifying a new provider. Routing every case through the registry would
+    leave that path untested.
+    """
+
+    def test_the_imported_name_is_not_the_registry_wrapper(self):
+        """Guards the premise of this whole class."""
+        self.assertIsNot(
+            mod.fetch_alibaba_token_plan_quota, PROVIDER_FETCHERS[PROVIDER_ID]
+        )
+
+    def test_direct_call_handles_the_normal_payload(self):
+        result = _fetch_direct(REAL_MONTHLY)
+        self.assertIsNone(result.unavailable_reason)
+        self.assertEqual(result.windows[0].used_percent, 12.68)
+
+    def test_direct_call_survives_an_absurd_integer_percentage(self):
+        """A 400-digit integer is valid JSON but overflows `float()`.
+
+        Before the guard this raised OverflowError out of the fetcher.
+        """
+        payload = '{"per1MonthPercentage": %s, "hasQuotaData": true}' % ("9" * 400)
+        result = _fetch_direct(payload)
+        self.assertEqual(result.unavailable_reason, "no-data")
+        self.assertEqual(result.windows, [])
+
+    def test_direct_call_survives_an_absurd_integer_reset(self):
+        """Same overflow on the timestamp path; the percentage is still good."""
+        payload = '{"per1MonthPercentage": 0.5, "per1MonthResetTime": %s}' % ("9" * 400)
+        result = _fetch_direct(payload)
+        self.assertIsNone(result.unavailable_reason)
+        self.assertEqual(result.windows[0].used_percent, 50.0)
+        self.assertIsNone(result.windows[0].reset_at)
+
+    def test_direct_call_survives_nan_and_infinity_strings(self):
+        for raw in ('"NaN"', '"Infinity"', '"-Infinity"', '"nan"', '"inf"'):
+            with self.subTest(raw=raw):
+                result = _fetch_direct(
+                    '{"per1MonthPercentage": %s, "hasQuotaData": true}' % raw
+                )
+                self.assertEqual(result.unavailable_reason, "no-data")
+
+    def test_direct_call_survives_an_empty_string_percentage(self):
+        result = _fetch_direct('{"per1MonthPercentage": "", "hasQuotaData": true}')
+        self.assertEqual(result.unavailable_reason, "no-data")
+
+    def test_direct_call_maps_an_unexpected_exception_to_fetch_error(self):
+        with mock.patch.object(mod, "resolve_cli", side_effect=RuntimeError("boom")):
+            result: QuotaResult = mod.fetch_alibaba_token_plan_quota()  # type: ignore[assignment]
+        self.assertEqual(result.unavailable_reason, "fetch-error")
+
+    def test_direct_call_never_raises_on_hostile_payloads(self):
+        big = "9" * 400
+        hostile = [
+            '{"per1MonthPercentage": %s, "hasQuotaData": true}' % big,
+            '{"per1MonthPercentage": -%s}' % big,
+            '{"per1MonthPercentage": %s.%s}' % (big, big),
+            '{"per1MonthPercentage": 1e400}',
+            '{"per1MonthPercentage": {"nested": 1}}',
+            '{"per1MonthPercentage": [0.5]}',
+            '{"per1MonthResetTime": %s, "per1MonthPercentage": 0.1}' % big,
+            '{"per%sMonthPercentage": 0.1}' % big,
+            "{}",
+            "[]",
+            "null",
+            "",
+            "not json",
+            '{"hasQuotaData": true}',
+        ]
+        for payload in hostile:
+            with self.subTest(payload=payload[:40]):
+                try:
+                    result = _fetch_direct(payload)
+                except Exception as exc:  # noqa: BLE001 - that is the bug
+                    self.fail("direct call raised %s: %s" % (type(exc).__name__, exc))
+                self.assertIsInstance(result, QuotaResult)
+                self.assertEqual(result.label, PROVIDER_ID)
+
+
+class AsFloatTests(unittest.TestCase):
+    """The shared numeric reader is where both overflow paths met."""
+
+    def test_an_integer_too_large_for_a_double_is_none(self):
+        self.assertIsNone(mod._as_float(int("9" * 400)))
+
+    def test_a_huge_float_literal_string_is_none(self):
+        self.assertIsNone(mod._as_float("1e400"))
+
+    def test_nan_and_infinities_are_none(self):
+        for value in (float("nan"), float("inf"), float("-inf"), "NaN", "inf", "-Infinity"):
+            with self.subTest(value=value):
+                self.assertIsNone(mod._as_float(value))
+
+    def test_blank_and_junk_strings_are_none(self):
+        for value in ("", "   ", "n/a", "12%", None, [], {}, True, False):
+            with self.subTest(value=value):
+                self.assertIsNone(mod._as_float(value))
+
+    def test_real_numbers_pass_through(self):
+        self.assertEqual(mod._as_float(0.5), 0.5)
+        self.assertEqual(mod._as_float(0), 0.0)
+        self.assertEqual(mod._as_float("0.25"), 0.25)
+        self.assertEqual(mod._as_float(" 1798560000000 "), 1798560000000.0)
+
+
 class PercentConversionTests(unittest.TestCase):
     def test_zero_is_a_real_zero_not_a_missing_value(self):
         result = _fetch(stdout='{"per1MonthPercentage": 0, "hasQuotaData": true}')

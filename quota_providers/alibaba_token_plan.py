@@ -21,8 +21,11 @@ plugin only reads the CLI's stdout.
 **Values are fractions of 1, not percents.** ``per1MonthPercentage`` of
 ``0.12676`` is rendered by the CLI's own text mode as ``12.7% used``, so the
 figure is multiplied by 100 here. Taking it literally would under-report usage
-by 100x; ``test_alibaba_token_plan`` pins that exact pair so a change of
-convention upstream breaks a test instead of quietly lying on the card.
+by 100x. ``test_alibaba_token_plan`` pins that observed pair, which guards the
+``*100`` conversion against a local regression — it cannot detect the vendor
+re-scaling the field, since a re-scaled live value still satisfies a static
+fixture. If the card ever disagrees with the console, re-check against the
+CLI's text mode rather than trusting the offline suite.
 
 Window identity comes from the field *prefix*, never from position, because the
 set of windows is plan-dependent. This account (Essential) exposes only the
@@ -51,6 +54,7 @@ from __future__ import annotations
 
 import glob
 import json
+import math
 import os
 import re
 import shutil
@@ -155,18 +159,24 @@ def resolve_cli() -> Optional[str]:
 
 
 def _as_float(value: Any) -> Optional[float]:
+    """Tolerant numeric read: anything unusable is None, never an exception.
+
+    ``float()`` raises ``OverflowError`` on an integer too large for a double,
+    and JSON puts no bound on integer size — so a *syntactically valid* payload
+    can carry a 400-digit number. Guarding the conversion here rather than at
+    each call site keeps both consumers (percentages and reset timestamps)
+    exception-free.
+    """
     if isinstance(value, bool) or value is None:
         return None
-    if isinstance(value, (int, float)):
-        number = float(value)
-    elif isinstance(value, str):
+    if isinstance(value, (int, float, str)):
         try:
-            number = float(value.strip())
-        except ValueError:
+            number = float(value.strip() if isinstance(value, str) else value)
+        except (ValueError, OverflowError, TypeError):
             return None
     else:
         return None
-    if number != number or number in (float("inf"), float("-inf")):
+    if not math.isfinite(number):  # NaN and ±inf are not readings
         return None
     return number
 
@@ -341,8 +351,7 @@ def _load_json(raw: Optional[str]) -> Optional[Dict[str, Any]]:
     return parsed if isinstance(parsed, dict) else None
 
 
-@register(PROVIDER_ID)
-def fetch_alibaba_token_plan_quota() -> QuotaResult:
+def _fetch_token_plan_quota() -> QuotaResult:
     executable = resolve_cli()
     if not executable:
         return build_unavailable(PROVIDER_ID, "missing-cli")
@@ -368,3 +377,19 @@ def fetch_alibaba_token_plan_quota() -> QuotaResult:
     if (stdout or "").strip() or (stderr or "").strip():
         return build_unavailable(PROVIDER_ID, "bad-json")
     return build_unavailable(PROVIDER_ID, "no-data")
+
+
+@register(PROVIDER_ID)
+def fetch_alibaba_token_plan_quota() -> QuotaResult:
+    """Token Plan quota, or a QuotaResult carrying the reason it is missing.
+
+    The body is wrapped here as well as in ``register``: that decorator stores a
+    guarded wrapper in ``PROVIDER_FETCHERS`` but returns the *original*
+    function, so this module-level name — the one ``add-provider.md`` tells you
+    to call directly when verifying a new provider — would otherwise be the one
+    unguarded entry point. "Never raises" has to hold for both.
+    """
+    try:
+        return _fetch_token_plan_quota()
+    except Exception:  # noqa: BLE001 - fail-open by contract
+        return build_unavailable(PROVIDER_ID, "fetch-error")
