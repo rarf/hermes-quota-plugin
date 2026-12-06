@@ -17,6 +17,7 @@ export const PROVIDER_NAMES = {
   'opencode-go': 'OpenCode Go', copilot: 'Copilot', zai: 'Z.ai',
   commandcode: 'CommandCode', cursor: 'Cursor', antigravity: 'Antigravity',
   minimax: 'MiniMax', ollama: 'Ollama',
+  'alibaba-token-plan': 'Alibaba Token Plan',
 };
 
 function friendlyName(id, record, account) {
