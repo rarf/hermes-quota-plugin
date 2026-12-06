@@ -18,9 +18,57 @@
 | `minimax` | Subscription Key **or** OAuth (`minimax-oauth`) | Token Plan 5h + Weekly windows per model; pay-as-you-go keys show `no-subscription`. Subscription Keys from both MiniMax platforms work: the CN hosts (`minimaxi.com`) are tried after the international ones when a host rejects the key as "invalid api key". The `video` model bucket is **opt-in** (default off — low tiers don't include video, so the entry reports a meaningless 100%). Enable with `hermes config set plugins.entries.quota.settings.minimaxVideoEnabled true` or `HERMES_QUOTA_MINIMAX_VIDEO_ENABLED=1`. |
 | `ollama` | `OLLAMA_API_KEY` (`sk-…`, from ollama.com/settings) | Ollama Cloud, from `GET /api/balance` (included allowance + balance, the reset period, purchased credit) and `GET /api/usage?range=30d` (spend, requests, tokens); `POST /api/me` supplies the plan label. The **Included credits** bar is the share drawn from the plan allowance, and the reset is the provider's own `period.until`. **Account balance** is the purchased wallet, which is separate money. See below. |
 | `grok` | Hermes `xai-oauth` bearer, then browser cookies | **Opt-in**, disabled by default. Reuses the Hermes xAI OAuth access token for the billing endpoint when present, then falls back to `grok_session.json`, Firefox, and Chromium-family cookies. Windows DPAPI/AES-GCM cookie decryption is supported; the xAI API exposes no plan or account name, so the card shows neither. |
+| `alibaba-token-plan` | Bailian CLI (`bl usage token-plan --output json`) | Alibaba Cloud Model Studio Token Plan. The CLI owns the credential — the plugin never reads its token store. Window set is plan-dependent and discovered from the payload's field prefixes (`per1Month` → Monthly, `per5Hour` → Session, `per1Week` → Weekly). See below. |
 
 Each fetcher is **fail-open**: a broken provider shows `unavailable (<reason>)`
 and never blocks the rest.
+
+### Alibaba Token Plan
+
+Quota comes from the official Bailian CLI (`bl`, npm `bailian-cli`), which the
+user authenticates once:
+
+```bash
+npm i -g bailian-cli
+bl auth login --oauth
+bl usage token-plan --output json
+```
+
+```json
+{ "per1MonthPercentage": 0.12676311648907113,
+  "per1MonthResetTime": 1798560000000,
+  "hasQuotaData": true }
+```
+
+There is no documented public REST endpoint for Token Plan usage, so the CLI is
+the data source — and it keeps the credential: the plugin runs one read-only
+command and parses stdout. It never opens, parses or logs the CLI's token store.
+
+**The percentages are fractions of 1, not percents.** The CLI's own text mode
+renders `0.12676` as `12.7% used`, so the value is multiplied by 100. A unit
+test pins that exact pair, so a change of convention upstream fails a test
+rather than silently under-reporting usage by 100x.
+
+**Which windows appear depends on the plan.** Windows are discovered from the
+payload's field prefixes rather than a hardcoded list, so a window added later
+shows up with no code change:
+
+| Field prefix | Card |
+| --- | --- |
+| `per5Hour` | `Session` |
+| `per1Week` | `Weekly` |
+| `per1Month` | `Monthly` |
+| `per<n><Unit>` | `<n> <Units>`, e.g. `3 Days` |
+
+Reset times are epoch milliseconds, used verbatim as the provider published
+them. The payload carries no plan tier, so the card shows no plan label.
+
+If `bl` is installed somewhere off the daemon's `PATH` (an nvm or volta shim is
+often missing from a service environment), point the plugin at it with
+`HERMES_QUOTA_BL_PATH=/full/path/to/bl`. Reason codes: `missing-cli` (not
+installed), `not-authenticated` (run `bl auth login --oauth`), `no-data`
+(`hasQuotaData:false` or no window in the payload), `cli-error`, `bad-json`,
+`timeout`.
 
 ### Ollama
 
