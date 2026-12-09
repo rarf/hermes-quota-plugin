@@ -94,6 +94,12 @@ with Antigravity's installed-app OAuth client identity, then calls Google's
 quota service using the spoofed `User-Agent: antigravity/2.8.0 windows/amd64`.
 Credential stores are read-only; refreshed tokens stay in memory.
 
+On Google AI Pro the summary lists only the Claude/GPT group. When it has no
+Gemini bucket, one extra `retrieveUserQuota` call (project from `loadCodeAssist`)
+adds a first window named `Gemini`: the lowest remaining fraction of the
+`gemini-*` buckets and their earliest reset. Google reports no window length for
+it, so none is shown. If that call fails, the window is simply omitted.
+
 ### DeepSeek
 
 Reads the documented [`GET /user/balance`](https://api-docs.deepseek.com/api/get-user-balance)

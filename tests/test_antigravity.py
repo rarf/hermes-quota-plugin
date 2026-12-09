@@ -351,6 +351,221 @@ class FetchTests(unittest.TestCase):
         self.assertIsNone(result.plan)
 
 
+_SUMMARY_3P_ONLY = {"groups": [{"displayName": "Claude and GPT models", "buckets": [
+    {"bucketId": "3p-weekly", "resetTime": "2026-12-14T07:34:17Z", "remainingFraction": 0.9},
+    {"bucketId": "3p-5h", "resetTime": "2026-12-09T12:34:17Z", "remainingFraction": 0.5},
+]}]}
+_LOAD_PRO = {"cloudaicompanionProject": "synthetic-project-1",
+             "currentTier": {}, "paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"}}
+_USER_QUOTA = {"buckets": [
+    {"modelId": "gemini-3-pro", "remainingFraction": 0.9699,
+     "resetTime": "2026-12-09T14:00:00Z", "tokenType": "REQUESTS"},
+    {"modelId": "gemini-3-flash", "remainingFraction": 0.9699,
+     "resetTime": "2026-12-09T13:30:00Z", "tokenType": "REQUESTS"},
+    {"modelId": "claude-sonnet", "remainingFraction": 0.1,
+     "resetTime": "2026-12-09T12:00:00Z", "tokenType": "REQUESTS"},
+    {"modelId": "tab_completion", "remainingFraction": 0.2, "tokenType": "REQUESTS"},
+]}
+
+
+def _fetch_pro(summary=None, load=_LOAD_PRO, user_quota=_USER_QUOTA, user_quota_status=None,
+               user_quota_raises=None, deadline_factory=None):
+    """Run the fetcher; returns ``(result, calls)`` with every POST recorded."""
+    calls = []
+
+    def _post(path, access_token, **kwargs):  # noqa: ANN001, ANN003, ARG001
+        body = kwargs.get("body")
+        calls.append((path, json.loads(body) if body else None))
+        if path == mod._QUOTA_PATH:
+            return (_SUMMARY_3P_ONLY if summary is None else summary), None
+        if path == mod._LOAD_PATH:
+            return load, None
+        if path == mod._USER_QUOTA_PATH:
+            if user_quota_raises is not None:
+                raise user_quota_raises
+            return (None, user_quota_status) if user_quota_status else (user_quota, None)
+        raise AssertionError(path)
+
+    patches = [
+        mock.patch.object(mod, "_load_credential", return_value={"token": {}}),
+        mock.patch.object(mod, "_access_token", return_value=("ya29.fake", None)),
+        mock.patch.object(mod, "_post", side_effect=_post),
+    ]
+    if deadline_factory is not None:
+        patches.append(mock.patch.object(mod, "Deadline", deadline_factory))
+    for patch in patches:
+        patch.start()
+    try:
+        return mod.fetch_antigravity_quota(), calls
+    finally:
+        for patch in patches:
+            patch.stop()
+
+
+class GeminiWindowTests(unittest.TestCase):
+    def test_gemini_window_is_added_first_with_min_fraction_and_earliest_reset(self):
+        result, calls = _fetch_pro()
+        self.assertIsNone(result.unavailable_reason)
+        self.assertEqual([w.label for w in result.windows],
+                         ["Gemini", "Claude/GPT · 5h", "Claude/GPT · week"])
+        gemini = result.windows[0]
+        self.assertAlmostEqual(gemini.used_percent, 3.01, places=2)
+        self.assertEqual(gemini.reset_at, "2026-12-09T13:30:00Z")
+        self.assertEqual(result.plan, "Google AI Pro")
+        self.assertEqual([p for p, _ in calls],
+                         [mod._QUOTA_PATH, mod._LOAD_PATH, mod._USER_QUOTA_PATH])
+        self.assertEqual(calls[-1][1], {"project": "synthetic-project-1"})
+
+    def test_lowest_remaining_fraction_wins_and_non_gemini_buckets_are_ignored(self):
+        quota = {"buckets": [
+            {"modelId": "gemini-a", "remainingFraction": 0.8, "resetTime": "2026-12-09T15:00:00Z"},
+            {"modelId": "gemini-b", "remainingFraction": 0.25, "resetTime": "2026-12-09T16:00:00Z"},
+            {"modelId": "claude-x", "remainingFraction": 0.0, "resetTime": "2026-12-09T10:00:00Z"},
+            {"modelId": "gemini-no-reset", "remainingFraction": 0.0},
+            {"modelId": "gemini-bad", "remainingFraction": 7, "resetTime": "2026-12-09T09:00:00Z"},
+        ]}
+        result, _ = _fetch_pro(user_quota=quota)
+        self.assertEqual(result.windows[0].label, "Gemini")
+        self.assertAlmostEqual(result.windows[0].used_percent, 75.0)
+        self.assertEqual(result.windows[0].reset_at, "2026-12-09T15:00:00Z")
+
+    def test_exhausted_bucket_without_fraction_counts_as_fully_used(self):
+        quota = {"buckets": [{"modelId": "gemini-a", "resetTime": "2026-12-09T15:00:00Z"}]}
+        result, _ = _fetch_pro(user_quota=quota)
+        self.assertEqual(result.windows[0].used_percent, 100.0)
+
+    def test_no_window_length_is_invented(self):
+        result, _ = _fetch_pro()
+        self.assertEqual(result.windows[0].label, "Gemini")
+        self.assertNotRegex(result.windows[0].label, r"5h|week|day|month")
+
+    def test_summary_with_gemini_buckets_skips_the_extra_call(self):
+        result, calls = _fetch_pro(summary=_LIVE)
+        self.assertNotIn(mod._USER_QUOTA_PATH, [p for p, _ in calls])
+        self.assertEqual(len(result.windows), 4)
+        self.assertNotIn("Gemini", [w.label for w in result.windows])
+        self.assertEqual([p for p, _ in calls].count(mod._LOAD_PATH), 1)
+
+    def test_load_code_assist_is_called_once(self):
+        _, calls = _fetch_pro()
+        self.assertEqual([p for p, _ in calls].count(mod._LOAD_PATH), 1)
+
+    def test_extra_call_http_failure_omits_the_window_only(self):
+        for status in (401, 403, 500):
+            with self.subTest(status=status):
+                result, _ = _fetch_pro(user_quota_status=status)
+                self.assertIsNone(result.unavailable_reason)
+                self.assertEqual([w.label for w in result.windows],
+                                 ["Claude/GPT · 5h", "Claude/GPT · week"])
+                self.assertEqual(result.plan, "Google AI Pro")
+
+    def test_extra_call_exception_omits_the_window_only(self):
+        result, _ = _fetch_pro(user_quota_raises=RuntimeError("synthetic"))
+        self.assertIsNone(result.unavailable_reason)
+        self.assertEqual(len(result.windows), 2)
+
+    def test_unusable_extra_payloads_omit_the_window(self):
+        for payload in ({}, {"buckets": []}, {"buckets": "x"}, [], "x",
+                        {"buckets": [{"modelId": "tab_x", "remainingFraction": 0.5}]},
+                        {"buckets": [{"modelId": "gemini-a", "remainingFraction": 0.5,
+                                      "resetTime": "not-a-time"}]}):
+            with self.subTest(payload=payload):
+                result, _ = _fetch_pro(user_quota=payload)
+                self.assertEqual(len(result.windows), 2)
+
+    def test_missing_project_skips_the_extra_call(self):
+        result, calls = _fetch_pro(load={"paidTier": {"name": "Google AI Pro"}})
+        self.assertNotIn(mod._USER_QUOTA_PATH, [p for p, _ in calls])
+        self.assertEqual(len(result.windows), 2)
+
+    def test_project_object_form_is_accepted(self):
+        result, calls = _fetch_pro(load={"cloudaicompanionProject": {"id": "proj-obj"}})
+        self.assertEqual(calls[-1][1], {"project": "proj-obj"})
+        self.assertEqual(result.windows[0].label, "Gemini")
+
+    def test_exhausted_budget_skips_both_extra_calls(self):
+        clock = [0.0]
+        original = mod.Deadline
+
+        def factory(budget):
+            return original(budget, clock=lambda: clock[0])
+
+        def spend_budget(path, access_token, **kwargs):  # noqa: ANN001, ANN003, ARG001
+            calls.append(path)
+            clock[0] += 1000.0
+            return _SUMMARY_3P_ONLY, None
+
+        calls = []
+        with mock.patch.object(mod, "_load_credential", return_value={"token": {}}), \
+                mock.patch.object(mod, "_access_token", return_value=("t", None)), \
+                mock.patch.object(mod, "Deadline", factory), \
+                mock.patch.object(mod, "_post", side_effect=spend_budget):
+            result = mod.fetch_antigravity_quota()
+        self.assertEqual(calls, [mod._QUOTA_PATH])
+        self.assertIsNone(result.unavailable_reason)
+        self.assertEqual(len(result.windows), 2)
+        self.assertIsNone(result.plan)
+
+    def test_budget_spent_by_load_code_assist_skips_the_gemini_call(self):
+        clock = [0.0]
+        original = mod.Deadline
+        calls = []
+
+        def post(path, access_token, **kwargs):  # noqa: ANN001, ANN003, ARG001
+            calls.append(path)
+            if path == mod._LOAD_PATH:
+                clock[0] += 1000.0
+                return _LOAD_PRO, None
+            return _SUMMARY_3P_ONLY, None
+
+        with mock.patch.object(mod, "_load_credential", return_value={"token": {}}), \
+                mock.patch.object(mod, "_access_token", return_value=("t", None)), \
+                mock.patch.object(mod, "Deadline", lambda b: original(b, clock=lambda: clock[0])), \
+                mock.patch.object(mod, "_post", side_effect=post):
+            result = mod.fetch_antigravity_quota()
+        self.assertEqual(calls, [mod._QUOTA_PATH, mod._LOAD_PATH])
+        self.assertEqual(len(result.windows), 2)
+        self.assertEqual(result.plan, "Google AI Pro")
+
+    def test_extra_call_is_clamped_to_the_remaining_budget(self):
+        clock = [0.0]
+        original = mod.Deadline
+        seen = {}
+
+        def post(path, access_token, **kwargs):  # noqa: ANN001, ANN003, ARG001
+            if path == mod._LOAD_PATH:
+                clock[0] = mod._FETCH_BUDGET_S - 3.0
+                return _LOAD_PRO, None
+            if path == mod._USER_QUOTA_PATH:
+                seen["timeout"] = kwargs["timeout"]
+                return _USER_QUOTA, None
+            return _SUMMARY_3P_ONLY, None
+
+        with mock.patch.object(mod, "_load_credential", return_value={"token": {}}), \
+                mock.patch.object(mod, "_access_token", return_value=("t", None)), \
+                mock.patch.object(mod, "Deadline", lambda b: original(b, clock=lambda: clock[0])), \
+                mock.patch.object(mod, "_post", side_effect=post):
+            result = mod.fetch_antigravity_quota()
+        self.assertLess(3.0, mod._TIMEOUT_S)
+        self.assertAlmostEqual(seen["timeout"], 3.0, places=3)
+        self.assertEqual(result.windows[0].label, "Gemini")
+
+    def test_post_sends_the_body_with_the_same_headers(self):
+        seen = {}
+
+        def opener(req, timeout=None):  # noqa: ANN001, ARG001
+            seen["data"] = req.data
+            seen["ua"] = req.get_header("User-agent")
+            seen["url"] = req.full_url
+            return _FakeResponse(b"{}")
+
+        with mock.patch.object(mod, "urlopen_no_redirect", opener):
+            mod._post(mod._USER_QUOTA_PATH, "t", body=b'{"project": "p"}')
+        self.assertEqual(seen["data"], b'{"project": "p"}')
+        self.assertEqual(seen["ua"], mod._USER_AGENT)
+        self.assertTrue(seen["url"].endswith("/v1internal:retrieveUserQuota"))
+
+
 class AntigravityOptInTests(unittest.TestCase):
     def _enabled_via_config(self, value):
         config = types.ModuleType("hermes_cli.config")

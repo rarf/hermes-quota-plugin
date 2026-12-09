@@ -45,6 +45,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from .base import (
@@ -72,6 +73,7 @@ _TOKEN_URL = "https://oauth2.googleapis.com/token"
 _BASE = "https://daily-cloudcode-pa.googleapis.com"
 _QUOTA_PATH = "/v1internal:retrieveUserQuotaSummary"
 _LOAD_PATH = "/v1internal:loadCodeAssist"
+_USER_QUOTA_PATH = "/v1internal:retrieveUserQuota"
 _USER_AGENT = "antigravity/2.8.0 windows/amd64"
 _TIMEOUT_S = 15.0
 # The refresh, quota and plan calls are serial, so three 15s timeouts is 45s --
@@ -284,7 +286,8 @@ def _access_token(cred: dict[str, Any], deadline: "Deadline | None" = None) -> t
 # -- HTTP ----------------------------------------------------------------------
 
 
-def _post(path: str, access_token: str, *, timeout: float = _TIMEOUT_S) -> tuple[Optional[dict], Optional[int]]:
+def _post(path: str, access_token: str, *, timeout: float = _TIMEOUT_S,
+          body: bytes = b"{}") -> tuple[Optional[dict], Optional[int]]:
     """POST JSON with the bearer. Returns ``(data, http_status)``.
 
     ``http_status`` is None on success and on a transport failure alike.
@@ -293,7 +296,7 @@ def _post(path: str, access_token: str, *, timeout: float = _TIMEOUT_S) -> tuple
     """
     try:
         with urlopen_no_redirect(urllib.request.Request(
-            _BASE + path, data=b"{}", method="POST",
+            _BASE + path, data=body, method="POST",
             headers={"Authorization": f"Bearer {access_token}",
                      "Content-Type": "application/json",
                      "Accept": "application/json",
@@ -350,11 +353,16 @@ def _window(bucket: dict[str, Any], label: str) -> Optional[QuotaWindow]:
                        reset_at=reset)
 
 
-def _plan(access_token: str, *, timeout: float = _TIMEOUT_S) -> Optional[str]:
-    """Plan name from loadCodeAssist, or None. paidTier first: Google reports
+def _load_code_assist(access_token: str, *, timeout: float = _TIMEOUT_S) -> Optional[dict]:
+    """The loadCodeAssist payload (plan + project), or None."""
+    data, _status = _post(_LOAD_PATH, access_token, timeout=timeout)
+    return data if isinstance(data, dict) else None
+
+
+def _plan_from(data: Optional[dict]) -> Optional[str]:
+    """Plan name from a loadCodeAssist payload. paidTier first: Google reports
     currentTier as ``free-tier`` even on a paid subscription (verified live).
     """
-    data, _status = _post(_LOAD_PATH, access_token, timeout=timeout)
     if not isinstance(data, dict):
         return None
     for key in ("paidTier", "currentTier"):
@@ -366,6 +374,82 @@ def _plan(access_token: str, *, timeout: float = _TIMEOUT_S) -> Optional[str]:
             if isinstance(name, str) and name.strip():
                 return name.strip()
     return None
+
+
+def _plan(access_token: str, *, timeout: float = _TIMEOUT_S) -> Optional[str]:
+    """Plan name from loadCodeAssist, or None."""
+    return _plan_from(_load_code_assist(access_token, timeout=timeout))
+
+
+def _project(data: Optional[dict]) -> Optional[str]:
+    """``cloudaicompanionProject`` from loadCodeAssist (a string or ``{id}``)."""
+    if not isinstance(data, dict):
+        return None
+    project = data.get("cloudaicompanionProject")
+    if isinstance(project, dict):
+        project = project.get("id")
+    return project.strip() if isinstance(project, str) and project.strip() else None
+
+
+def _parse_time(value: str) -> Optional[datetime]:
+    try:
+        stamp = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+
+
+def _gemini_window(payload: Any) -> Optional[QuotaWindow]:
+    """One ``Gemini`` window from a retrieveUserQuota payload, or None.
+
+    Only ``gemini-*`` buckets with a ``resetTime`` count (``tab_*`` buckets have
+    none). A bucket with a reset but no fraction is exhausted, as in
+    ``_window``. The used share comes from the lowest remaining fraction; the
+    reset is the earliest reset. No window length is claimed.
+    """
+    if not isinstance(payload, dict):
+        return None
+    if isinstance(payload.get("response"), dict):
+        payload = payload["response"]
+    lowest: Optional[float] = None
+    earliest: Optional[tuple[datetime, str]] = None
+    for bucket in payload.get("buckets") or ():
+        if not isinstance(bucket, dict):
+            continue
+        model = bucket.get("modelId") or bucket.get("model_id")
+        reset = bucket.get("resetTime") or bucket.get("reset_time")
+        if not (isinstance(model, str) and model.startswith("gemini-")
+                and isinstance(reset, str) and reset.strip()):
+            continue
+        stamp = _parse_time(reset)
+        if stamp is None:
+            continue
+        fraction = bucket.get("remainingFraction", bucket.get("remaining_fraction"))
+        if isinstance(fraction, bool) or not isinstance(fraction, (int, float)):
+            fraction = 0.0
+        elif not 0.0 <= fraction <= 1.0:
+            continue
+        lowest = fraction if lowest is None else min(lowest, fraction)
+        if earliest is None or stamp < earliest[0]:
+            earliest = (stamp, reset.strip())
+    if lowest is None or earliest is None:
+        return None
+    return QuotaWindow(label="Gemini", used_percent=round((1.0 - lowest) * 100.0, 2),
+                       reset_at=earliest[1])
+
+
+def _fetch_gemini_window(access_token: str, project: Optional[str],
+                         deadline: Deadline) -> Optional[QuotaWindow]:
+    """The Google AI Pro Gemini window, or None. Fail-open: never raises."""
+    if not project or deadline.expired():
+        return None
+    try:
+        payload, _status = _post(
+            _USER_QUOTA_PATH, access_token, timeout=deadline.slice(_TIMEOUT_S),
+            body=json.dumps({"project": project}).encode("utf-8"))
+        return _gemini_window(payload)
+    except Exception:  # noqa: BLE001 - an optional extra must not fail the provider
+        return None
 
 
 def fetch_antigravity_quota() -> QuotaResult:
@@ -404,10 +488,15 @@ def fetch_antigravity_quota() -> QuotaResult:
     if not windows:
         return build_unavailable(_PROVIDER_ID, "no-data")
     # The plan name is cosmetic, so it gets a small slice and is skipped rather
-    # than spending what is left of the budget on a label.
-    plan = None if deadline.expired() else _plan(
+    # than spending what is left of the budget on a label. The same payload
+    # carries the project the Gemini window needs.
+    load = None if deadline.expired() else _load_code_assist(
         access_token, timeout=min(_PLAN_BUDGET_S, deadline.remaining()))
-    return QuotaResult(label=_PROVIDER_ID, windows=windows, plan=plan)
+    if "gemini-5h" not in found and "gemini-weekly" not in found:
+        gemini = _fetch_gemini_window(access_token, _project(load), deadline)
+        if gemini is not None:
+            windows.insert(0, gemini)
+    return QuotaResult(label=_PROVIDER_ID, windows=windows, plan=_plan_from(load))
 
 
 # Antigravity is opt-in: it reads an OAuth token from another application's
