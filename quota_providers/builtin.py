@@ -93,8 +93,39 @@ def _core_anthropic_token() -> Optional[str]:
         from agent.anthropic_credentials import resolve_anthropic_token
 
         token = (resolve_anthropic_token() or "").strip()
-        return token or None
+        return token or _served_login_keychain_token()
     except Exception:  # noqa: BLE001 - standalone install / locked store
+        return None
+
+
+def _served_login_keychain_token() -> Optional[str]:
+    """Read-only Claude Code access token when a provider plugin serves that login.
+
+    A plugin that lists ``claude_code`` in ``serves_cli_logins`` (e.g. a Claude
+    subscription provider) makes core stop lending the login to the built-in
+    Anthropic provider, so ``resolve_anthropic_token()`` returns nothing and the
+    card reads ``no-credentials``. Quota only needs to *read* usage, so this
+    peeks at the Keychain entry without refreshing, rotating or writing it
+    (a refresh would log the serving plugin out). Honours
+    ``auth.adopt_external_logins: false`` and never returns an expired token.
+    """
+    try:
+        from agent.credential_sources import (
+            adopt_external_logins_enabled,
+            cli_login_served_by,
+        )
+        from agent.anthropic_credentials import (
+            _read_claude_code_credentials_from_keychain,
+            is_claude_code_token_valid,
+        )
+
+        if not adopt_external_logins_enabled() or not cli_login_served_by("claude_code"):
+            return None
+        creds = _read_claude_code_credentials_from_keychain()
+        if not creds or not is_claude_code_token_valid(creds):
+            return None
+        return (creds.get("accessToken") or "").strip() or None
+    except Exception:  # noqa: BLE001 - fail-open: no token means "no-credentials"
         return None
 
 
