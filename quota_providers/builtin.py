@@ -98,6 +98,49 @@ def _core_anthropic_token() -> Optional[str]:
         return None
 
 
+def _claude_code_serving_provider() -> Optional[str]:
+    """Name of a provider plugin that serves the Claude Code login itself, else None.
+
+    Since Hermes core hands the Claude Code login to such a plugin exclusively,
+    ``resolve_anthropic_token`` no longer returns it; the plugin's own
+    ``fetch_account_usage`` (Claude Code's ``get_usage``) is then the source.
+    """
+    try:
+        from providers import list_providers, provider_source
+
+        for profile in list_providers():
+            if ("claude_code" in (getattr(profile, "serves_cli_logins", None) or ())
+                    and provider_source(profile.name) == "user"):
+                return profile.name
+    except Exception:  # noqa: BLE001 - older core / no registry
+        return None
+    return None
+
+
+def _fetch_anthropic_via_serving_provider() -> Optional[QuotaResult]:
+    """Anthropic limits via the provider plugin that serves the Claude Code login.
+
+    The token is never read here: the plugin asks Claude Code for its usage.
+    Returns None when no such provider exists or it yields nothing usable.
+    """
+    name = _claude_code_serving_provider()
+    if not name:
+        return None
+    try:
+        from agent.account_usage import fetch_account_usage
+
+        snap = fetch_account_usage(name)
+    except Exception:  # noqa: BLE001 - fail-open by contract
+        return None
+    if snap is None:
+        return None
+    result = _snapshot_to_result(snap)
+    if not result.windows and not result.details:
+        return None
+    result.label = "anthropic"
+    return result
+
+
 def _core_anthropic_is_oauth(token: str) -> Optional[bool]:
     """Use the core token classifier when it is available."""
     try:
@@ -1023,6 +1066,10 @@ def _fetch_anthropic_single() -> QuotaResult:
     except Exception:
         return build_unavailable("anthropic", "fetch-error")
     if payload is None:
+        if reason == "no-credentials":
+            served = _fetch_anthropic_via_serving_provider()
+            if served is not None:
+                return served
         return build_unavailable("anthropic", reason or "no-data")
 
     windows, details = _parse_anthropic_usage(payload)
@@ -1044,7 +1091,8 @@ def _fetch_anthropic_multi(entries: list[dict[str, Any]]) -> QuotaResult:
     primary: Optional[QuotaResult] = None
     primary_reason: Optional[str] = None
     if not token:
-        primary_reason = "no-credentials"
+        primary = _fetch_anthropic_via_serving_provider()
+        primary_reason = None if primary else "no-credentials"
     elif _core_anthropic_is_oauth(token) is False:
         primary_reason = _ANTHROPIC_OAUTH_REQUIRED_REASON
     else:
