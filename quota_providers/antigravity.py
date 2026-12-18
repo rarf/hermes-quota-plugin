@@ -40,6 +40,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import os
 import subprocess
 import sys
 import urllib.error
@@ -327,7 +328,8 @@ def _buckets(payload: Any) -> dict[str, dict[str, Any]]:
         for bucket in group.get("buckets") or ():
             if not isinstance(bucket, dict):
                 continue
-            bucket_id = bucket.get("bucketId") or bucket.get("bucket_id")
+            # ``id`` is the key `agy usage --json` uses for the same bucket ids.
+            bucket_id = bucket.get("bucketId") or bucket.get("bucket_id") or bucket.get("id")
             if isinstance(bucket_id, str) and bucket_id and bucket_id not in found:
                 found[bucket_id] = bucket
     return found
@@ -368,13 +370,92 @@ def _plan(access_token: str, *, timeout: float = _TIMEOUT_S) -> Optional[str]:
     return None
 
 
+# -- Antigravity CLI fallback ----------------------------------------------------
+#
+# Newer Antigravity CLI builds keep their login under a different Credential
+# Manager target (``gemini:antigravity-unified`` on Windows, observed with agy on
+# 2026-12-18), so the reader above finds nothing. The CLI itself reports the
+# same buckets without this plugin touching any credential:
+#
+#     agy usage --json
+#     -> {"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [
+#          {"name": "Gemini Models", "buckets": [{"id": "gemini-weekly",
+#           "window": "weekly", "remaining_fraction": 1,
+#           "reset_time": "2026-12-24T22:08:00Z"}]}]}}}
+#
+# Used only when no stored credential is readable. No token is read, refreshed
+# or sent by this path; the CLI talks to Google under its own login.
+_CLI_TIMEOUT_S = 12.0
+
+
+def _agy_path() -> Optional[str]:
+    """The agy executable, or None. A gateway started with a minimal PATH still
+    finds the per-user Windows install (``%LOCALAPPDATA%\\agy\\bin\\agy.exe``)."""
+    names = ("agy.exe", "agy") if sys.platform == "win32" else ("agy",)
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        for name in names:
+            candidate = os.path.join(folder.strip('"'), name) if folder else ""
+            if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+    if sys.platform == "win32":
+        local = os.environ.get("LOCALAPPDATA")
+        if local:
+            candidate = os.path.join(local, "agy", "bin", "agy.exe")
+            if os.path.isfile(candidate):
+                return candidate
+    return None
+
+
+def _cli_usage(timeout: float) -> Optional[dict[str, Any]]:
+    """``command.data`` from ``agy usage --json``, or None (fail-open)."""
+    exe = _agy_path()
+    if not exe or timeout <= 0:
+        return None
+    extra: dict[str, Any] = {}
+    if sys.platform == "win32":
+        extra["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        done = subprocess.run([exe, "usage", "--json"], stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=timeout, check=False, **extra)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    if done.returncode != 0 or not done.stdout:
+        return None
+    try:
+        out = json.loads(done.stdout[: 1 << 20].decode("utf-8", "replace"))
+    except ValueError:
+        return None
+    command = out.get("command") if isinstance(out, dict) else None
+    data = command.get("data") if isinstance(command, dict) else None
+    return data if isinstance(data, dict) else None
+
+
+def _windows_from(payload: Any) -> list[QuotaWindow]:
+    found = _buckets(payload)
+    return [w for w in (
+        _window(found[bucket_id], f"{group} · {label}")
+        for bucket_id, label, group in _BUCKETS if bucket_id in found
+    ) if w is not None]
+
+
+def _fetch_via_cli(deadline: "Deadline") -> QuotaResult:
+    data = _cli_usage(deadline.slice(_CLI_TIMEOUT_S))
+    if data is None:
+        return build_unavailable(_PROVIDER_ID, "no-credentials")
+    windows = _windows_from(data)
+    if not windows:
+        return build_unavailable(_PROVIDER_ID, "no-data")
+    return QuotaResult(label=_PROVIDER_ID, windows=windows, plan=None,
+                       details=["Read from the Antigravity CLI (agy usage)"])
+
+
 def fetch_antigravity_quota() -> QuotaResult:
     # The refresh, quota and plan calls are serial; they share one deadline so
     # the provider as a whole stays inside quota_cache.REFRESH_BUDGET_S.
     deadline = Deadline(_FETCH_BUDGET_S)
     cred = _load_credential()
     if not cred:
-        return build_unavailable(_PROVIDER_ID, "no-credentials")
+        return _fetch_via_cli(deadline)
     access_token, reason = _access_token(cred, deadline)
     if not access_token:
         return build_unavailable(_PROVIDER_ID, reason or "auth-failed")
@@ -396,11 +477,7 @@ def fetch_antigravity_quota() -> QuotaResult:
             return build_unavailable(_PROVIDER_ID, "timeout")
         return build_unavailable(_PROVIDER_ID, "fetch-error")
 
-    found = _buckets(payload)
-    windows = [w for w in (
-        _window(found[bucket_id], f"{group} · {label}")
-        for bucket_id, label, group in _BUCKETS if bucket_id in found
-    ) if w is not None]
+    windows = _windows_from(payload)
     if not windows:
         return build_unavailable(_PROVIDER_ID, "no-data")
     # The plan name is cosmetic, so it gets a small slice and is skipped rather

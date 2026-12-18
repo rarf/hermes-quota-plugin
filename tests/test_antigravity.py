@@ -111,7 +111,8 @@ def _fetch_with_post(post):
 
 class CredentialTests(unittest.TestCase):
     def test_no_credential_is_no_credentials(self):
-        with mock.patch.object(mod, "_load_credential", return_value=None):
+        with mock.patch.object(mod, "_load_credential", return_value=None), \
+                mock.patch.object(mod, "_cli_usage", return_value=None):
             self.assertEqual(
                 mod.fetch_antigravity_quota().unavailable_reason, "no-credentials")
 
@@ -391,10 +392,77 @@ class AntigravityOptInTests(unittest.TestCase):
         cli.config = config
         with mock.patch.dict(sys.modules, {"hermes_cli": cli, "hermes_cli.config": config}):
             with mock.patch.dict(os.environ, {}, clear=True), \
-                    mock.patch.object(mod, "_load_credential", return_value=None) as load_credential:
+                    mock.patch.object(mod, "_load_credential", return_value=None) as load_credential, \
+                    mock.patch.object(mod, "_cli_usage", return_value=None):
                 result = PROVIDER_FETCHERS["antigravity"]()
         self.assertEqual(result.unavailable_reason, "no-credentials")
         load_credential.assert_called_once_with()
+
+
+# Live-captured `agy usage --json` (Antigravity CLI, 2026-12-18), command.data only.
+_AGY_USAGE = {
+    "description": "Within each group, models share a weekly limit.",
+    "groups": [{"name": "Gemini Models",
+                "description": "Models within this group: Gemini 4 Hydrogen",
+                "buckets": [{"id": "gemini-weekly", "name": "Weekly Limit Remaining",
+                             "window": "weekly", "remaining_fraction": 1,
+                             "reset_time": "2026-12-24T22:08:00Z"}]}],
+}
+
+
+class CliFallbackTests(unittest.TestCase):
+    def test_cli_used_when_no_stored_credential(self):
+        with mock.patch.object(mod, "_load_credential", return_value=None), \
+                mock.patch.object(mod, "_cli_usage", return_value=_AGY_USAGE), \
+                mock.patch.object(mod, "_post") as post:
+            result = mod.fetch_antigravity_quota()
+        post.assert_not_called()
+        self.assertIsNone(result.unavailable_reason)
+        self.assertIsNone(result.plan)
+        self.assertEqual([(w.label, w.used_percent, w.reset_at) for w in result.windows],
+                         [("Gemini · week", 0.0, "2026-12-24T22:08:00Z")])
+
+    def test_stored_credential_wins_over_cli(self):
+        with mock.patch.object(mod, "_cli_usage") as cli:
+            result = _fetch()
+        cli.assert_not_called()
+        self.assertEqual(len(result.windows), 4)
+
+    def test_cli_without_known_buckets_is_no_data(self):
+        with mock.patch.object(mod, "_load_credential", return_value=None), \
+                mock.patch.object(mod, "_cli_usage", return_value={"groups": []}):
+            self.assertEqual(mod.fetch_antigravity_quota().unavailable_reason, "no-data")
+
+    def _run(self, completed=None, exc=None):
+        kwargs = {"side_effect": exc} if exc else {"return_value": completed}
+        with mock.patch.object(mod, "_agy_path", return_value="agy"), \
+                mock.patch.object(mod.subprocess, "run", **kwargs) as run:
+            return mod._cli_usage(5.0), run
+
+    def test_cli_parses_command_data(self):
+        out = json.dumps({"status": "SUCCESS", "command": {"name": "usage", "data": _AGY_USAGE}})
+        data, run = self._run(mod.subprocess.CompletedProcess([], 0, out.encode(), b""))
+        self.assertEqual(data, _AGY_USAGE)
+        self.assertEqual(run.call_args.args[0], ["agy", "usage", "--json"])
+        self.assertEqual(run.call_args.kwargs["timeout"], 5.0)
+
+    def test_cli_failures_are_none(self):
+        cp = mod.subprocess.CompletedProcess
+        self.assertIsNone(self._run(cp([], 1, b"{}", b"err"))[0])
+        self.assertIsNone(self._run(cp([], 0, b"not json", b""))[0])
+        self.assertIsNone(self._run(cp([], 0, b'{"command": []}', b""))[0])
+        self.assertIsNone(self._run(exc=mod.subprocess.TimeoutExpired("agy", 5))[0])
+        self.assertIsNone(self._run(exc=OSError("gone"))[0])
+
+    def test_cli_absent_or_out_of_budget_is_none(self):
+        with mock.patch.object(mod, "_agy_path", return_value=None), \
+                mock.patch.object(mod.subprocess, "run") as run:
+            self.assertIsNone(mod._cli_usage(5.0))
+        run.assert_not_called()
+        with mock.patch.object(mod, "_agy_path", return_value="agy"), \
+                mock.patch.object(mod.subprocess, "run") as run:
+            self.assertIsNone(mod._cli_usage(0.0))
+        run.assert_not_called()
 
 
 class RegistrationTests(unittest.TestCase):
