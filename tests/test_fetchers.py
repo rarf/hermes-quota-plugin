@@ -753,6 +753,60 @@ class KimiFetcherTests(unittest.TestCase):
         self.assertEqual(rate.used_percent, 57.0)
         self.assertEqual(rate.reset_at, "2026-09-23T04:08:05.435444Z")
 
+    def test_moonshot_platform_key_reports_the_wallet(self):
+        """Pay-as-you-go Moonshot keys have no /usages; the wallet is the data."""
+        from quota_providers import kimi
+
+        captured = {}
+
+        def _opener(req, timeout=None):
+            captured["req"] = req
+            return _FakeResponse(json.dumps({"code": 0, "data": {
+                "available_balance": 14.959089, "voucher_balance": 4.97955,
+                "cash_balance": 9.97954}, "scode": "0x0", "status": True}).encode("utf-8"))
+
+        with mock.patch.object(kimi, "_load_hermes_creds",
+                               return_value=("sk-test", "https://api.moonshot.ai/v1")), \
+             mock.patch.object(kimi, "_load_creds", return_value=(None, None)), \
+             mock.patch.object(kimi, "urlopen_no_redirect", _opener):
+            res = kimi.fetch_kimi_quota()
+        self.assertEqual(captured["req"].full_url, "https://api.moonshot.ai/v1/users/me/balance")
+        self.assertEqual(captured["req"].get_header("Authorization"), "Bearer sk-test")
+        self.assertIsNone(res.unavailable_reason)
+        self.assertEqual(res.windows, [])
+        self.assertIsNone(res.plan)
+        bal = res.account_balances[0]
+        self.assertEqual((bal.currency, bal.total_balance, bal.granted_balance, bal.topped_up_balance),
+                         ("USD", "14.959089", "4.97955", "9.97954"))
+        self.assertTrue(res.api_calls_available)
+
+    def test_moonshot_cn_is_cny_and_lookalike_host_is_not_moonshot(self):
+        from quota_providers import kimi
+
+        self.assertEqual(kimi._moonshot_host("https://api.moonshot.cn/v1"), "api.moonshot.cn")
+        self.assertIsNone(kimi._moonshot_host("https://api.moonshot.ai.example/v1"))
+        self.assertIsNone(kimi._moonshot_host("https://api.kimi.com/coding"))
+        self.assertIsNone(kimi._moonshot_host(None))
+        self.assertEqual(kimi._MOONSHOT_CURRENCY["api.moonshot.cn"], "CNY")
+
+    def test_moonshot_balance_failures_are_honest(self):
+        from quota_providers import kimi
+
+        def _http(code):
+            def _opener(req, timeout=None):
+                _raise_closed_http_error(urllib.error.HTTPError(req.full_url, code, "x", {}, BytesIO(b"")))
+            return _opener
+
+        cases = [(_http(401), "auth-failed"), (_http(500), "http-500"),
+                 (lambda req, timeout=None: _FakeResponse(b"nope"), "bad-json"),
+                 (lambda req, timeout=None: _FakeResponse(b'{"data": {}}'), "no-data")]
+        for opener, reason in cases:
+            with self.subTest(reason=reason), \
+                    mock.patch.object(kimi, "_load_hermes_creds",
+                                      return_value=("sk-test", "https://api.moonshot.ai/v1")), \
+                    mock.patch.object(kimi, "urlopen_no_redirect", opener):
+                self.assertEqual(kimi.fetch_kimi_quota().unavailable_reason, reason)
+
     def test_session_file_fallback_when_hermes_auth_absent(self):
         """Standalone installs keep the legacy ~/kimi_session.json path."""
         from quota_providers import kimi

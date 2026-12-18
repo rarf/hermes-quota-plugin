@@ -29,11 +29,13 @@ from __future__ import annotations
 
 import json
 import os
+import urllib.parse
 import urllib.request
 import urllib.error
+from decimal import Decimal
 from typing import Optional
 
-from .base import QuotaResult, QuotaWindow, build_unavailable, urlopen_no_redirect
+from .base import AccountBalance, QuotaResult, QuotaWindow, build_unavailable, urlopen_no_redirect
 
 _DEFAULT_BASE_URL = "https://api.kimi.com/coding"
 _WEB_URL = "https://www.kimi.com/apiv2/kimi.gateway.billing.v1.BillingService/GetUsages"
@@ -213,9 +215,78 @@ def _fetch_with(headers: dict, url: str, method: str = "GET", body: Optional[byt
     return QuotaResult(label="kimi", windows=windows, plan=None, unavailable_reason=None)
 
 
+# Moonshot Open Platform (pay-as-you-go ``sk-...`` keys, not Kimi For Coding).
+# These keys have no plan windows: ``{base}/v1/usages`` is HTTP 404 there. The
+# account wallet is ``GET {base}/v1/users/me/balance`` (verified live
+# 2026-12-18 on api.moonshot.ai with a Hermes-managed kimi-coding key)::
+#
+#     {"code": 0, "data": {"available_balance": 14.959089,
+#                          "voucher_balance": 4.97955, "cash_balance": 9.97954},
+#      "scode": "0x0", "status": true}
+#
+# api.moonshot.ai bills in USD and api.moonshot.cn in CNY.
+_MOONSHOT_CURRENCY = {"api.moonshot.ai": "USD", "api.moonshot.cn": "CNY"}
+
+
+def _moonshot_host(base_url: Optional[str]) -> Optional[str]:
+    """The Moonshot platform host a base URL points at, else None (host match, never a prefix)."""
+    try:
+        host = (urllib.parse.urlsplit((base_url or "").strip()).hostname or "").lower()
+    except ValueError:
+        return None
+    return host if host in _MOONSHOT_CURRENCY else None
+
+
+def _decimal_text(value) -> Optional[str]:
+    """Provider number as a decimal string (no float noise), or None."""
+    number = _as_float(value)
+    if number is None or number != number or number in (float("inf"), float("-inf")):
+        return None
+    return format(Decimal(str(number)).normalize(), "f")
+
+
+def _fetch_moonshot_balance(api_key: str, host: str) -> QuotaResult:
+    req = urllib.request.Request(f"https://{host}/v1/users/me/balance", method="GET",
+                                 headers={"Authorization": f"Bearer {api_key}",
+                                          "Accept": "application/json"})
+    req.add_header("User-Agent", "HermesAgent")
+    try:
+        with urlopen_no_redirect(req, timeout=15) as resp:
+            raw = resp.read(1 << 20)
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            return build_unavailable("kimi", "auth-failed")
+        return build_unavailable("kimi", f"http-{e.code}")
+    except Exception as e:
+        return build_unavailable("kimi", f"fetch-error:{type(e).__name__}")
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return build_unavailable("kimi", "bad-json")
+    body = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(body, dict):
+        return build_unavailable("kimi", "no-data")
+    total = _decimal_text(body.get("available_balance"))
+    if total is None:
+        return build_unavailable("kimi", "no-data")
+    voucher = _decimal_text(body.get("voucher_balance"))
+    cash = _decimal_text(body.get("cash_balance"))
+    currency = _MOONSHOT_CURRENCY[host]
+    details = [f"{currency} available: {total}"
+               + (f"; voucher: {voucher}" if voucher is not None else "")
+               + (f"; cash: {cash}" if cash is not None else ""),
+               "Moonshot Open Platform pay-as-you-go balance (no plan windows)"]
+    return QuotaResult(label="kimi", details=details,
+                       account_balances=[AccountBalance(currency, total, voucher, cash)],
+                       api_calls_available=(_as_float(body.get("available_balance")) or 0.0) > 0)
+
+
 def fetch_kimi_quota() -> QuotaResult:
     api_key, base_url = _load_hermes_creds()
     if api_key:
+        host = _moonshot_host(base_url)
+        if host is not None:
+            return _fetch_moonshot_balance(api_key, host)
         return _fetch_with({"Authorization": f"Bearer {api_key}"},
                            _usages_url(base_url), "GET") or build_unavailable("kimi", "no-data")
     legacy_key, token = _load_creds()
