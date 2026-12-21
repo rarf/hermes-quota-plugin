@@ -1,11 +1,10 @@
 """Accounts view: which credential the active profile uses, fallbacks and sign-in gaps.
 
-Read-only trial contract:
+Read-only contract:
 
 * the view covers the ACTIVE profile only; a caller-supplied sibling home is ignored;
-* credential-pool *metadata* is reported unavailable — it is never read from ``auth.json``, because no
-  supported, sanitized host API exposes it here. An empty listing therefore means "unknown", not "no
-  credentials";
+* after a separate opt-in, a local adapter projects typed metadata from the selected profile's
+  persisted pools and the native shared-root fallback; no credential values leave the adapter;
 * ``set_priority`` / ``set_strategy`` refuse immediately: account mutations are unavailable in this trial
   and no write path (CLI child process, audit row) is reachable.
 
@@ -22,7 +21,11 @@ Hermes facts this module mirrors (``agent/credential_pool.py``, ``hermes_cli/aut
 
 from __future__ import annotations
 
+import json
+import math
+import os
 import re
+import stat
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -95,9 +98,115 @@ def supported_strategies() -> List[str]:
 
 
 def _auth_pool(home: Path) -> Dict[str, List[Dict[str, Any]]]:
-    # No documented sanitized pool-metadata API is wired into this trial.
-    # Never open a credential store merely to render optional account metadata.
-    return {}
+    if not trial.account_metadata_enabled():
+        return {}
+    active = hermes_home()
+    root = trial.scoped_root()
+    if home not in (active, root):
+        raise ValueError("profile scope")
+    path = home / "auth.json"
+    if path.is_symlink() or home.is_symlink():
+        raise ValueError("credential path is an alias")
+    # The host's general auth reader can copy corrupt input to a .corrupt file.
+    # This metadata adapter opens one bounded regular file read-only, with no
+    # migration/refresh/fallback on malformed input and no raw text in errors.
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return {}
+    limit = 8 * 1024 * 1024
+    with os.fdopen(fd, "rb") as stream:
+        st = os.fstat(stream.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+            raise ValueError("unsupported credential store")
+        blob = stream.read(limit + 1)
+    if len(blob) > limit:
+        raise ValueError("oversized credential store")
+    saved = json.loads(blob.decode("utf-8-sig"))
+    if not isinstance(saved, dict):
+        raise ValueError("unsupported credential store")
+    pool, providers = saved.get("credential_pool", {}), saved.get("providers", {})
+    if not isinstance(pool, dict) or not isinstance(providers, dict):
+        raise ValueError("unsupported credential store")
+    projected = {}
+    for provider, entries in pool.items():
+        if not _known_pool_provider(provider):
+            continue
+        if not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries):
+            raise ValueError("unsupported pool rows")
+        if entries:
+            projected[provider] = [_pool_metadata(entry, i) for i, entry in enumerate(entries)]
+    for provider, state in providers.items():
+        if provider not in projected and _known_pool_provider(provider) and isinstance(state, dict):
+            tokens = state.get("tokens")
+            if state.get("access_token") or isinstance(tokens, dict) and tokens.get("access_token"):
+                projected[provider] = [{"auth_type": "oauth", "source": "saved-login", "last_status": "unknown"}]
+    return projected
+
+
+def _known_pool_provider(provider: Any) -> bool:
+    if not isinstance(provider, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", provider):
+        return False
+    if provider in SIGNIN_HINTS or provider in ("kimi-coding", "ollama-cloud", "openai"):
+        return True
+    try:
+        from hermes_cli.auth import is_known_auth_provider
+        return is_known_auth_provider(provider)
+    except (ImportError, AttributeError):
+        return False
+
+
+def _pool_metadata(entry: Dict[str, Any], index: int) -> Dict[str, Any]:
+    # No raw labels, ids, errors, model cooldown keys, URLs or origin strings:
+    # several are user/operator supplied and can contain credential material.
+    out: Dict[str, Any] = {"source": "persisted-pool"}
+    auth_type = entry.get("auth_type")
+    if auth_type in ("oauth", "api_key", "external_process"):
+        out["auth_type"] = auth_type
+    status = entry.get("last_status")
+    out["last_status"] = status if status in ("available", "active", "exhausted", "dead") else "unknown"
+    for k in ("priority", "request_count", "last_error_code"):
+        value = entry.get(k)
+        if type(value) is int and 0 <= value <= 2**53 - 1:
+            out[k] = value
+    reset = entry.get("last_error_reset_at")
+    if isinstance(reset, str) and len(reset) <= 40:
+        reset = iso_ts(reset)
+    if isinstance(reset, (int, float)) and not isinstance(reset, bool) and 0 < reset < 1e15 and math.isfinite(reset):
+        out["last_error_reset_at"] = reset
+    out.setdefault("priority", index)
+    return out
+
+
+def _root_pool_shareable(provider: str, rows: List[Dict[str, Any]]) -> bool:
+    if any(row.get("auth_type") == "external_process" for row in rows):
+        return False
+    try:
+        from hermes_cli.auth import pool_is_per_profile
+        return not pool_is_per_profile(provider)
+    except (ImportError, AttributeError):
+        # Older Hermes: restrict the fallback to known native credentials.
+        return provider in {"anthropic", "nous", "openai-codex"}
+
+
+def inventory() -> Tuple[Dict[str, Tuple[str, List[Dict[str, Any]]]], Dict[str, Any]]:
+    if not trial.account_metadata_enabled():
+        return {}, {"available": False, "reason": trial.METADATA_REASON}
+    active, root = hermes_home(), trial.scoped_root()
+    owner = _profile_name(active, root)
+    try:
+        own = _auth_pool(active)
+    except (OSError, ValueError, RecursionError):
+        return {}, {"available": False, "reason": "active-account-store-unavailable"}
+    pools = {p: (owner, rows) for p, rows in own.items()}
+    if active != root:
+        try:
+            for provider, rows in _auth_pool(root).items():
+                if provider not in pools and _root_pool_shareable(provider, rows):
+                    pools[provider] = (ROOT_PROFILE, rows)
+        except (OSError, ValueError, RecursionError):
+            return pools, {"available": True, "reason": "shared-account-store-unavailable"}
+    return pools, {"available": True, "reason": None}
 
 
 def _profile_name(home: Path, root: Path) -> str:
@@ -182,7 +291,11 @@ def _row(provider: str, e: Dict[str, Any], index: int, sole: bool, now: float) -
                if isinstance(t, (int, float)) and not isinstance(t, bool) and t > now}
     until = _until(e, provider, sole)
     # exhausted = Hermes skips the credential until `until`; cooldown = only some models are parked
-    if e.get("last_status") == "exhausted" and (until is None or until > now):
+    if e.get("last_status") == "dead":
+        status = "dead"
+    elif e.get("last_status") == "unknown":
+        status = "unknown"
+    elif e.get("last_status") == "exhausted" and (until is None or until > now):
         status = "exhausted"
     elif live_cd:
         status = "cooldown"
@@ -333,37 +446,24 @@ def _unavailable(items: List[Dict[str, Any]], root: Path, now: float) -> List[Di
 
 # ---------- the payload ----------
 
-def _pools(homes: List[Tuple[str, Path]], root: Path, now: float, configs: Dict[str, Dict[str, Any]],
+def _pools(saved: Dict[str, Tuple[str, List[Dict[str, Any]]]], active: str, now: float, configs: Dict[str, Dict[str, Any]],
            qidx: Dict[str, Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, str]]]:
     """One entry per (provider, owner) pool + {profile: {provider: own|shared}}."""
-    root_pool = _auth_pool(root)
-    own = {name: (root_pool if name == ROOT_PROFILE else _auth_pool(home)) for name, home in homes}
-    providers = sorted({p for pools in own.values() for p in pools})
     pools: List[Dict[str, Any]] = []
-    access: Dict[str, Dict[str, str]] = {name: {} for name, _ in homes}
-    for prov in providers:
-        owners = [name for name, _ in homes if own[name].get(prov)]
-        for owner in owners:
-            if owner == ROOT_PROFILE:
-                users = [name for name, _ in homes if name == ROOT_PROFILE or not own[name].get(prov)]
-            else:
-                users = [owner]
-            for u in users:
-                access[u][prov] = "own" if u == owner else "shared"
-            entries = _ordered(own[owner][prov])
-            rows = [_row(prov, e, i, len(entries) == 1, now) for i, e in enumerate(entries)]
-            first = next((r for r in rows if r["status"] == "active"), None)
-            if first is not None:
-                first["tried_first"] = True
-            _attach_quota(prov, rows, qidx)
-            strategies = {u: _strategies(configs.get(u, {})).get(prov, DEFAULT_STRATEGY) for u in users}
-            pools.append({
-                "provider": prov, "owner": owner, "shared": owner == ROOT_PROFILE and len(users) > 1,
-                "used_by": users, "strategies": strategies,
-                "explicit_strategy": {u: prov in _strategies(configs.get(u, {})) for u in users},
-                "rows": rows, "quota": _provider_quota(prov, qidx),
-                "writable": all(r["id"] for r in rows) and len(rows) > 1,
-            })
+    access: Dict[str, Dict[str, str]] = {active: {}}
+    strategies = _strategies(configs.get(active, {}))
+    for prov, (owner, raw) in sorted(saved.items()):
+        shared = owner != active
+        access[active][prov] = "shared" if shared else "own"
+        entries = _ordered(raw)
+        rows = [_row(prov, e, i, len(entries) == 1, now) for i, e in enumerate(entries)]
+        # The provider cache is not proof of an account match. Keep it separate.
+        pools.append({
+            "provider": prov, "owner": owner, "shared": shared, "used_by": [active],
+            "strategies": {active: strategies.get(prov, DEFAULT_STRATEGY)},
+            "explicit_strategy": {active: prov in strategies},
+            "rows": rows, "quota": _provider_quota(prov, qidx), "writable": False,
+        })
     return pools, access
 
 
@@ -384,7 +484,8 @@ def accounts_payload(items: Optional[List[Dict[str, Any]]] = None, now: Optional
             errors["quota_cache"] = ("%s: %s" % (type(e).__name__, e))[:200]
     configs = {name: read_config(home) for name, home in homes}
     qidx = _quota_index(items)
-    pools, access = _pools(homes, root, now, configs, qidx)
+    saved, metadata = inventory()
+    pools, access = _pools(saved, active_profile(), now, configs, qidx)
     profiles = []
     for name, _home in homes:
         cfg = configs.get(name, {})
@@ -400,7 +501,7 @@ def accounts_payload(items: Optional[List[Dict[str, Any]]] = None, now: Optional
         "pools": pools, "profiles": profiles, "unavailable": _unavailable(items, root, now),
         "settings_paths": {"providers": PROVIDERS_ACCOUNTS_PATH, "keys": PROVIDERS_KEYS_PATH,
                            "fallbacks": FALLBACK_SETTINGS_PATH},
-        "metadata": {"available": trial.ACCOUNT_METADATA, "reason": trial.METADATA_REASON},
+        "metadata": metadata,
         "capabilities": {"set_priority": trial.ACCOUNT_MUTATIONS, "set_strategy": trial.ACCOUNT_MUTATIONS,
                          "reorder_fallbacks": False, "assign_account_to_profile": False},
         "errors": errors,

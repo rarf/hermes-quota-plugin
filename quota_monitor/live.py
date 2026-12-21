@@ -21,7 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 from . import clis, context, store, trial
-from .common import (cost_expr, kanban_dbs, num, pid_alive, profile_homes, read_json, ro, row_cost,
+from .common import (cost_expr, num, pid_alive, profile_homes, read_json, ro, row_cost,
                      session_costs, table_cols, usage_cost_expr)
 
 ACTIVE_WINDOW = 600            # a session with activity in the last N seconds counts as running
@@ -191,26 +191,8 @@ def _open_for(r: Dict[str, Any], by_id: Dict, table: Dict) -> Dict[str, Any]:
 # ---------- kanban cards (running rows) ----------
 
 def kanban_cards(root: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
-    if not trial.SHARED_KANBAN:
-        return {}
-    out = {}
-    for board, db in kanban_dbs(root):
-        if not db.exists():
-            continue
-        try:
-            with ro(db) as c:
-                cols = table_cols(c, "tasks")
-                bk = "block_kind" if "block_kind" in cols else "NULL AS block_kind"
-                wp = "worker_pid" if "worker_pid" in cols else "NULL AS worker_pid"
-                for r in c.execute("""SELECT id, title, assignee, status, started_at, last_heartbeat_at, %s, %s
-                                      FROM tasks WHERE status = 'running'""" % (wp, bk)):
-                    out[r["id"]] = {"id": r["id"], "board": board, "title": r["title"], "assignee": r["assignee"],
-                                    "status": r["status"], "started_at": num(r["started_at"]),
-                                    "heartbeat": num(r["last_heartbeat_at"]), "worker_pid": r["worker_pid"],
-                                    "block_kind": r["block_kind"]}
-        except sqlite3.Error:
-            continue
-    return out
+    """Live remains profile-local. Shared board activity belongs in the Kanban tab."""
+    return {}
 
 
 def match_kanban_sessions(rows: List[Dict[str, Any]], cards: Dict[str, Dict[str, Any]]) -> set:
@@ -415,17 +397,18 @@ def model_speed(homes: List[Tuple[str, Path]], since: float) -> List[Dict[str, A
                    for (src, m), v in rows.items() if v["dur"]), key=lambda x: -x["turns"])
 
 
-def model_speed_cached(homes: List[Tuple[str, Path]]) -> List[Dict[str, Any]]:
+def model_speed_cached(homes: List[Tuple[str, Path]], *, record: bool = True) -> List[Dict[str, Any]]:
     trial.require_enrollment()
     homes = trial.allowed_homes(homes)
     cached = store.kv_get("model_speed", max_age=SPEED_TTL)
     if isinstance(cached, list):
         return cached
     data = model_speed(homes, time.time() - 86400)
-    try:
-        store.kv_set("model_speed", data)
-    except sqlite3.Error:
-        pass
+    if record:
+        try:
+            store.kv_set("model_speed", data)
+        except sqlite3.Error:
+            pass
     return data
 
 

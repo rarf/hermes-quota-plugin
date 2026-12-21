@@ -220,9 +220,9 @@ class KanbanBoundaryTests(_HomeCase):
 
 class AccountMetadataTests(_HomeCase):
     def test_account_metadata_never_opens_credential_store(self):
-        with patch.object(accounts, "read_json", side_effect=AssertionError("credential read")):
+        with patch.object(accounts.os, "open", side_effect=AssertionError("credential read")):
             self.assertEqual(accounts._auth_pool(Path("/synthetic")), {})
-        with patch.object(health, "_auth_pool", side_effect=AssertionError("credential read")):
+        with patch.object(accounts, "_auth_pool", side_effect=AssertionError("credential read")):
             self.assertEqual(health.read_pools(Path("/synthetic")), {})
 
     def test_accounts_root_cannot_escape_the_active_profile(self):
@@ -247,7 +247,7 @@ class AccountMetadataTests(_HomeCase):
             payload = accounts.accounts_payload(items=[], now=time.time())
         self.assertEqual(payload["pools"], [])
         self.assertFalse(payload["metadata"]["available"])
-        self.assertEqual(payload["metadata"]["reason"], "no-supported-sanitized-host-api")
+        self.assertEqual(payload["metadata"]["reason"], "account-metadata-disabled")
         self.assertFalse(payload["capabilities"]["set_priority"])
         self.assertFalse(payload["capabilities"]["set_strategy"])
 

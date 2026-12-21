@@ -16,8 +16,8 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import quote
 
-from . import trial
-from .common import hermes_home, hermes_root, iso_ts, read_config
+from . import accounts as account_inventory, trial
+from .common import iso_ts, read_config
 
 DAY = 86400
 RECENT_ERROR = 3600  # an error newer than the last success within this window marks a model failing
@@ -73,7 +73,7 @@ def _read_log(path: Path):
                 code = _CODE.search(summary)
                 ls.events.append((datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").timestamp(),
                                   fields["provider"], fields["model"], fields.get("error_type"),
-                                  int(code.group(1)) if code else None, summary[:220]))
+                                  int(code.group(1)) if code else None, None))
     cutoff = time.time() - 7 * DAY
     ls.events = [e for e in ls.events if e[0] >= cutoff]
     return ls.events
@@ -95,24 +95,12 @@ def _config(home: Path):
 
 # ---------- accounts ----------
 
-def _auth_pool(home: Path) -> dict:
-    # Pool metadata is unavailable until a supported sanitized host API exists.
-    return {}
-
-
 def read_pools(home: Optional[Path] = None) -> dict:
-    """Always {} in this trial: no supported sanitized host API exposes pool metadata, and reading
-    ``auth.json`` directly is prohibited. Consumers must report metadata unavailable, not "no credentials"."""
-    if not trial.ACCOUNT_METADATA:
+    """Effective provider rows for the active profile; never accepted from a sibling."""
+    if home is not None and not trial.home_in_scope(home):
         return {}
-    home = Path(home) if home is not None else hermes_home()
-    pool = {k: v for k, v in _auth_pool(home).items() if isinstance(v, list)}
-    root = hermes_root(home)
-    if root != home:
-        for k, v in _auth_pool(root).items():
-            if isinstance(v, list) and v and not pool.get(k):
-                pool[k] = v
-    return pool
+    pools, _ = account_inventory.inventory()
+    return {p: rows for p, (_, rows) in pools.items()}
 
 
 def _exhausted_until(provider: str, raw: dict, sole: bool) -> Optional[float]:
@@ -131,7 +119,7 @@ def _exhausted_until(provider: str, raw: dict, sole: bool) -> Optional[float]:
     return None
 
 
-def _accounts(quota_items, pools=None):
+def _accounts(quota_items, pools=None, metadata_available=False):
     """Per provider: its pooled credentials (status, lock, cooldowns; never a token) + the quota reading of the
     provider's main cache row. Extra plugin account rows (``anthropic:<id>``) are separate logins outside the
     Hermes pool, so they do not lock pool credentials."""
@@ -145,7 +133,7 @@ def _accounts(quota_items, pools=None):
     for prov in sorted(set(pools) | set(snap)):
         entries = [e for e in pools.get(prov) or [] if isinstance(e, dict)]
         creds = []
-        for e in entries:
+        for i, e in enumerate(account_inventory._ordered(entries)):
             cooldowns = {m: t for m, t in (e.get("model_cooldowns") or {}).items()
                          if isinstance(t, (int, float)) and t > now} if isinstance(e.get("model_cooldowns"), dict) else {}
             exp = e.get("expires_at_ms")
@@ -153,7 +141,7 @@ def _accounts(quota_items, pools=None):
                 # Agent Monitor verified which Anthropic account each credential belongs to; the plugin does not
                 # (no identity calls), so these stay None for shape compatibility.
                 "account_key": None, "verification": None, "reason": None, "http": None,
-                "label": e.get("label"), "source": e.get("source"), "auth_type": e.get("auth_type"),
+                "label": "#%d" % (i + 1), "source": e.get("source"), "auth_type": e.get("auth_type"),
                 "priority": e.get("priority"), "status": e.get("last_status"), "status_at": e.get("last_status_at"),
                 "error_code": e.get("last_error_code"),
                 "error_reason": e.get("last_error_reason") or e.get("failure_reason"),
@@ -165,8 +153,8 @@ def _accounts(quota_items, pools=None):
             })
         q = snap.get(prov, {})
         out[prov] = {"provider": prov, "credentials": creds, "plan": q.get("plan"),
-                     "metadata_available": trial.ACCOUNT_METADATA,
-                     "accounts_count": None, "credentials_count": len(creds) if trial.ACCOUNT_METADATA else None,
+                     "metadata_available": metadata_available,
+                     "accounts_count": None, "credentials_count": len(creds) if metadata_available else None,
                      "account_keys": [],
                      "unavailable": q.get("unavailable"), "details": q.get("details") or [],
                      "unavailable_code": None, "unavailable_http": None,
@@ -225,11 +213,9 @@ def _chains(chains_cfg, accounts, models, now, accounts_known=True):
             until = rate = None
             if fp == prov and not fb.get("base_url"):
                 state, reason = "skip", "same_backend"
-            elif not creds and not accounts_known:
+            elif not creds:
                 # an empty pool listing here means "metadata unavailable", not "this provider has no account"
                 state, reason = "unknown", "account_metadata_unavailable"
-            elif not creds:
-                state, reason = "skip", "no_credentials"
             elif all(c.get("locked") for c in creds):
                 until = min((c["exhausted_until"] for c in creds if c.get("exhausted_until")), default=None)
                 state, reason = "skip", "locked"
@@ -237,12 +223,14 @@ def _chains(chains_cfg, accounts, models, now, accounts_known=True):
                 state, reason, until = "skip", "cooldown", mm["cooldown_until"]
             elif mm.get("status") in ("failing", "degraded"):
                 state, reason, rate = "risky", "error_rate", mm.get("error_rate") or 0
+            elif not accounts_known or all(c.get("status") == "unknown" for c in creds):
+                state, reason = "unknown", "account_metadata_unavailable"
             else:
                 state, reason = "ok", None
             entries.append({"provider": fp, "model": fm, "state": state, "reason": reason, "until": until, "rate": rate})
         out.append({"profile": name, "provider": prov, "model": model_name,
                     "status": primary.get("status", "idle"), "fallbacks": entries,
-                    "usable": sum(e["state"] != "skip" for e in entries)})
+                    "usable": sum(e["state"] in ("ok", "risky") for e in entries)})
     return out
 
 
@@ -250,7 +238,10 @@ def health(homes, quota_items, pools=None):
     trial.require_enrollment()
     homes = trial.allowed_homes(homes)
     now = time.time()
-    accounts = _accounts(quota_items, pools)
+    saved, metadata = account_inventory.inventory()
+    if pools is None:
+        pools = {p: rows for p, (_, rows) in saved.items()}
+    accounts = _accounts(quota_items, pools, metadata["available"] and not metadata["reason"])
 
     models = {}
 
@@ -303,18 +294,10 @@ def health(homes, quota_items, pools=None):
                 mm["cooldown_until"] = max(mm["cooldown_until"] or 0, until)
 
     for acc in accounts.values():
-        # a provider-reported window at 100 % blocks every request until it resets, whatever the pool says
-        # (per credential when each account reports its own windows)
+        # A provider-level quota is not evidence that any individual pool row is locked.
         for cred in acc["credentials"]:
-            own = cred.pop("windows", None)
-            # (a window whose reset has passed is an old reading of a window that no longer exists: never locks)
-            full = [w for w in (own if own is not None else acc["windows"])
-                    if (w.get("used") or 0) >= 100 and (not w.get("reset") or w["reset"] > now)]
-            # an exhaustion whose lock has lapsed is retried by Hermes on the next request
-            cred["locked"] = bool(full) or (
+            cred["locked"] = cred["status"] == "dead" or (
                 cred["status"] == "exhausted" and (cred["exhausted_until"] is None or cred["exhausted_until"] > now))
-            if full and not (cred["exhausted_until"] and cred["exhausted_until"] > now):
-                cred["exhausted_until"] = min((w["reset"] for w in full if w.get("reset")), default=cred["exhausted_until"])
 
     # keep what matters: configured models, anything used in the last 7 days, fresh errors, cooldowns
     models = {k: m for k, m in models.items()
@@ -345,12 +328,12 @@ def health(homes, quota_items, pools=None):
         mm["recovered"] = bool(mm["errors_24h"] and err and (mm["last_ok"] or 0) > err["at"]
                                and err["at"] < now - RECOVERED_AFTER)
 
-    chains = _chains(chains_cfg, accounts, models, now, accounts_known=trial.ACCOUNT_METADATA)
+    chains = _chains(chains_cfg, accounts, models, now, accounts_known=metadata["available"] and not metadata["reason"])
 
     order = {"failing": 0, "account_exhausted": 1, "cooldown": 2, "degraded": 3, "ok": 4, "idle": 5}
     return {
         "now": now,
-        "account_metadata": {"available": trial.ACCOUNT_METADATA, "reason": trial.METADATA_REASON},
+        "account_metadata": metadata,
         "accounts": list(accounts.values()),
         "chains": chains,
         "models": sorted(models.values(), key=lambda m: (order[m["status"]], -(m["calls_24h"] or 0), m["model"])),
