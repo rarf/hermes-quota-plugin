@@ -1,4 +1,4 @@
-"""Quota items, history and burn rate from the plugin's own ``quota_cache.json`` (no network here).
+"""Quota items, chart history and shared forecasts from the local cache (no network).
 
 The cache is written by the existing refresh path (``quota_cache.refresh_quota_cache``); every refresh
 appends one reading per provider window to ``quota_monitor.db`` (``record_from_cache``), and the snapshot /
@@ -8,16 +8,16 @@ history commands catch up from the cache too, so a refresh done by any copy of t
 from __future__ import annotations
 
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .. import quota_history
 from . import store, trial
 from .common import hermes_home, iso_ts, num, read_json
 
 CACHE_NAME = "quota_cache.json"
-BURN_SPAN_S = 7200      # slope of used% over the last 2 h
-BURN_MIN_SPAN_S = 600   # ... measured over at least 10 min
 
 
 def read_cache() -> Dict[str, Any]:
@@ -33,56 +33,56 @@ def _windows(rec: Dict[str, Any]) -> List[Dict[str, Any]]:
     for w in rec.get("windows") or []:
         if not isinstance(w, dict):
             continue
-        out.append({"label": w.get("label") or "window", "used": num(w.get("used_percent")),
-                    "reset": iso_ts(w.get("reset_at"))})
+        row = {"label": w.get("label") or "window", "used": num(w.get("used_percent")),
+               "reset": iso_ts(w.get("reset_at"))}
+        if isinstance(w.get("key"), str) and w["key"]:
+            row["key"] = w["key"]
+        if "forecast" in w:
+            row["forecast"] = w["forecast"]
+        out.append(row)
     return out
 
 
-def items_from_cache(cache: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
-    """Agent Monitor-shaped quota items: {provider, base, name, plan, windows: [{label, used, reset}], ...}.
-
-    ``provider`` is the cache key (``anthropic``, ``anthropic:<account id>``, ...). Codex keeps its saved accounts
-    nested in one record; each becomes ``openai-codex:<account id>``."""
+def items_from_cache(cache: Optional[Dict[str, Any]] = None, *,
+                     at: Optional[float] = None) -> List[Dict[str, Any]]:
+    """Normalize quota items. With `at`, attach the shared forecast to this snapshot."""
     trial.require_enrollment()
     cache = read_cache() if cache is None else cache
-    fetched = iso_ts(cache.get("fetched_at"))
+    if at is not None:
+        quota_history.attach_forecasts(cache, datetime.fromtimestamp(at, timezone.utc))
+    providers = cache.get("providers") or {}
+    fetched = quota_history._parse_ts(cache.get("fetched_at"))
     items = []
-    for key, rec in (cache.get("providers") or {}).items():
-        if not isinstance(rec, dict):
-            continue
-        base = rec.get("provider") or str(key).split(":", 1)[0]
-        raw_nested = rec.get("accounts")
-        nested: List[Any] = raw_nested if isinstance(raw_nested, list) else []
-        rows = [(key, rec)]
-        for i, acc in enumerate(nested):
-            if isinstance(acc, dict):
-                raw_id = acc.get("id")
-                aid = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else "account%d" % (i + 1)
-                rows.append(("%s:%s" % (key, aid), dict(acc, provider=base)))
-        for pkey, r in rows:
-            raw_details = r.get("details")
-            details: List[Any] = raw_details if isinstance(raw_details, list) else []
-            items.append({
-                "provider": pkey, "base": base, "name": r.get("label") or pkey,
-                "account_label": r.get("account_label") or (r.get("label") if pkey != key else None),
-                "plan": r.get("plan"), "windows": _windows(r),
-                "details": [str(d) for d in details], "unavailable": r.get("unavailable_reason") or None,
-                "stale": any("stale" in str(d).lower() for d in details), "fetched_at": fetched,
-            })
+    for key, record, aid, inherited in quota_history.quota_records(providers):
+        base = record.get("provider") or key.split(":", 1)[0]
+        raw_details = record.get("details")
+        details: List[Any] = raw_details if isinstance(raw_details, list) else []
+        seen_at = quota_history.observed_at(record, quota_history._parse_ts(inherited) if inherited is not None else fetched)
+        # A primary account may change without the base cache key changing.
+        history_key = f"{key}:{aid}" if aid and key == base else key
+        items.append({
+            "provider": key, "base": base, "name": record.get("label") or key,
+            "account_label": record.get("account_label") or (record.get("label") if key not in providers else None),
+            "plan": record.get("plan"), "windows": _windows(record),
+            "details": [str(d) for d in details], "unavailable": record.get("unavailable_reason") or None,
+            "stale": bool(record.get("stale")) or any("stale" in str(d).lower() for d in details),
+            "fetched_at": seen_at.timestamp() if seen_at is not None else None,
+            "history_provider": history_key if aid is not None else None,
+        })
     return items
 
 
 def readings(items: List[Dict[str, Any]]) -> List[Tuple[str, str, float, Optional[float]]]:
     out = []
     for it in items:
-        if it.get("unavailable"):
+        key = it["history_provider"]
+        if key is None or it.get("unavailable") or it.get("stale"):
             continue
-        seen = set()
-        for w in it["windows"]:
-            if w["used"] is None or w["label"] in seen:
-                continue
-            seen.add(w["label"])
-            out.append((it["provider"], w["label"], w["used"], w["reset"]))
+        windows = [(quota_history.canonical_window_label(w), w) for w in it["windows"]]
+        counts = Counter(label for label, _ in windows)
+        for label, w in windows:
+            if w["used"] is not None and counts[label] == 1:
+                out.append((key, label, w["used"], w["reset"]))
     return out
 
 
@@ -97,13 +97,20 @@ def record_from_cache(cache: Optional[Dict[str, Any]] = None, home: Optional[Pat
                                "Quota history is scoped to the active profile only")
     cache = read_cache() if cache is None else cache
     stamp = cache.get("fetched_at")
-    ts = iso_ts(stamp)
-    if not ts:
+    if quota_history._parse_ts(stamp) is None:
         return 0
     db = Path(home) / store.DB_NAME if home is not None else None
     if store.kv_get("last_recorded_fetch", db=db) == stamp:
         return 0
-    n = store.append_readings(readings(items_from_cache(cache)), now=min(ts, time.time()), db=db)
+    now = time.time()
+    n = 0
+    by_stamp = defaultdict(list)
+    for item in items_from_cache(cache):
+        at = item["fetched_at"]
+        if at is not None and 0 <= now - at <= quota_history.MAX_SAMPLE_AGE.total_seconds():
+            by_stamp[at].append(item)
+    for at, items in by_stamp.items():
+        n += store.append_readings(readings(items), now=at, db=db)
     store.kv_set("last_recorded_fetch", stamp, db=db)
     return n
 
@@ -111,36 +118,27 @@ def record_from_cache(cache: Optional[Dict[str, Any]] = None, home: Optional[Pat
 def history(start: float, end: float) -> List[Dict[str, Any]]:
     series: Dict[Tuple[str, str], List[List[float]]] = defaultdict(list)
     for ts, prov, win, used, _reset in store.history_rows(start, end):
-        series[(prov, win)].append([ts, used])
+        if not quota_history.ambiguous_provider_key(prov):
+            series[(prov, quota_history.canonical_window_label(win))].append([ts, used])
     return [{"provider": p, "window": w, "points": sorted(pts)} for (p, w), pts in series.items()]
 
 
-def burn(now: Optional[float] = None) -> List[Dict[str, Any]]:
-    """Slope of used% over the last 2 h per window: [{provider, window, used, per_hour, eta_full,
-    fills_before_reset, reset}]."""
-    now = time.time() if now is None else now
-    resets: Dict[Tuple[str, str], Optional[float]] = {}
-    series: Dict[Tuple[str, str], List[Tuple[float, float]]] = defaultdict(list)
-    for ts, prov, win, used, reset in store.history_rows(now - BURN_SPAN_S, now + 60):
-        series[(prov, win)].append((ts, used))
-        resets[(prov, win)] = reset
+def burn(now: Optional[float] = None, *, items: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
+    """Expose the window forecast in the monitor payload, without a second estimator."""
+    trial.require_enrollment()
+    if items is None:
+        items = items_from_cache(at=time.time() if now is None else now)
     out = []
-    for (prov, win), pts in series.items():
-        pts.sort()
-        # a reset inside the span starts a new window: only the readings after the last drop count
-        start = 0
-        for i in range(1, len(pts)):
-            if pts[i][1] < pts[i - 1][1] - 0.5:
-                start = i
-        pts = pts[start:]
-        if len(pts) < 2 or pts[-1][0] - pts[0][0] < BURN_MIN_SPAN_S:
-            continue
-        (t0, u0), (t1, u1) = pts[0], pts[-1]
-        per_hour = (u1 - u0) / ((t1 - t0) / 3600)
-        eta = (100 - u1) / per_hour * 3600 if per_hour > 0.01 else None
-        reset = resets.get((prov, win))
-        eta_full = now + eta if eta else None
-        out.append({"provider": prov, "window": win, "used": u1, "per_hour": per_hour, "eta_full": eta_full,
-                    "reset": reset, "fills_before_reset": bool(eta_full and reset and eta_full < reset)})
-    out.sort(key=lambda b: (b["provider"], b["window"]))
-    return out
+    for item in items:
+        for window in item["windows"]:
+            f = window.get("forecast")
+            if f is None:
+                continue
+            at = item["fetched_at"]
+            hours = f["hours_to_zero"]
+            eta = at + hours * 3600 if hours is not None else None
+            out.append({**f, "provider": item["provider"], "window": window["label"],
+                        "used": window["used"], "per_hour": f["rate_percent_per_hour"],
+                        "reset": window["reset"], "eta_full": eta,
+                        "fills_before_reset": f["verdict"] == "exceeds"})
+    return sorted(out, key=lambda b: (b["provider"], b["window"]))

@@ -633,6 +633,56 @@ function remainingPct(w) {
 	return Math.max(0, Math.min(100, Math.round(100 - n)));
 }
 
+// A forecast is tied to the last observed value and expires with that reading.
+// Do not reconstruct a forecast from a legacy monitor payload or minute rate.
+function windowForecast(w, nowMs = Date.now()) {
+	const f = w?.forecast;
+	const at = Date.parse(f?.observed_at);
+	const reset = Date.parse(w?.reset_at);
+	if (!Number.isFinite(at) || !Number.isFinite(reset) || reset <= nowMs || at > nowMs || nowMs - at > 30 * 60_000) return null;
+	if (!Number.isFinite(f.projected_remaining) || !Number.isFinite(f.rate_percent_per_hour)) return null;
+	if (!["fits", "tight", "exceeds"].includes(f.verdict)) return null;
+	return f;
+}
+
+function forecastText(f) {
+	const day = f.pace_unit === "day";
+	const rate = f.rate_percent_per_hour * (day ? 24 : 1);
+	const left = f.projected_remaining;
+	const shown = Number(left.toFixed(1));
+	const remaining = left > 0 && left < 1 ? "<1" : left > 10 && shown === 10 ? ">10" : shown;
+	const pace = rate > 0 && rate < 0.05 ? "<0.1" : rate.toFixed(1);
+	return `→ ${remaining}% (${pace}%/${day ? "d" : "h"})`;
+}
+
+function forecastFill(f, nowMs) {
+	if (f?.verdict !== "exceeds") return null;
+	if (f.remaining_percent === 0) return 0;
+	if (!Number.isFinite(f.hours_to_zero)) return null;
+	return Math.max(0, (Date.parse(f.observed_at) - nowMs) / 1000 + f.hours_to_zero * 3600);
+}
+
+function ForecastMarker({ w, nowMs = Date.now() }) {
+	const f = windowForecast(w, nowMs);
+	if (!f) return null;
+	const tone = f.verdict === "fits" ? "good" : f.verdict === "tight" ? "warn" : "bad";
+	const fill = forecastFill(f, nowMs);
+	const day = f.pace_unit === "day";
+	const safe = (f.safe_rate_per_hour * (day ? 24 : 1)).toFixed(2);
+	const title = [
+		tr("forecastSpan", fmtSpan(f.span_hours * 3600)),
+		tr("forecastSafe", `${safe}%/${day ? "d" : "h"}`),
+		fill == null ? null : f.remaining_percent === 0 ? tr("credLocked") : tr("fillsIn", fmtSpan(fill)),
+		tr("forecastObserved", checkedDateTime(f.observed_at)),
+	].filter(Boolean).join(" · ");
+	return jsx("span", {
+		"data-forecast": f.verdict,
+		title,
+		style: { color: toneColor(tone), marginInlineStart: 4 },
+		children: forecastText(f),
+	});
+}
+
 // A provider record comes from a JSON cache file that a truncated write, a
 // hand edit, or an older/newer backend can leave in any shape. `x || []` is
 // null-safe but not type-safe: `{}` and `"text"` are both truthy and reach
@@ -1549,7 +1599,8 @@ function codexAccountsTip(provider, special) {
 			const countdown = relativeCountdown(w.reset_at);
 			const reset = countdown === tr("resetting") ? countdown : countdown ? tr("popoverReset", countdown) : "";
 			// A single window already has its remaining value in the account line.
-			lines.push(`  ${w.label}${windows.length > 1 ? ` · ${value}` : ""}${reset ? ` · ${reset}` : ""}`);
+			const forecast = quotaForecastAtom.get() && windowForecast(w);
+			lines.push(`  ${w.label}${windows.length > 1 ? ` · ${value}` : ""}${reset ? ` · ${reset}` : ""}${forecast ? ` · ${forecastText(forecast)}` : ""}`);
 		}
 	}
 	// Provider-level announcement: appended once, never repeated per account.
@@ -1731,8 +1782,9 @@ function providerWindowLines(pid, provider) {
 	for (const w of windows) {
 		const r = remainingPct(w);
 		const reset = w.reset_at ? formatReset(w.reset_at, "relative") : "";
+		const forecast = quotaForecastAtom.get() && windowForecast(w);
 		out.push(
-			`  ${w.label || tr("windowFallback")} · ${r == null ? "—" : tr("valueLeft", fmtPct(r))}${reset ? ` · ${tr("resetsAt", reset)}` : ""}`,
+			`  ${w.label || tr("windowFallback")} · ${r == null ? "—" : tr("valueLeft", fmtPct(r))}${reset ? ` · ${tr("resetsAt", reset)}` : ""}${forecast ? ` · ${forecastText(forecast)}` : ""}`,
 		);
 	}
 	return out;
@@ -2083,7 +2135,7 @@ function WindowBar({ r, tone }) {
 	});
 }
 
-function WindowTile({ w, resetFormat }) {
+function WindowTile({ w, resetFormat, forecastOn }) {
 	const t = useQT();
 	const r = remainingPct(w);
 	const tone = toneForRemaining(r);
@@ -2097,9 +2149,9 @@ function WindowTile({ w, resetFormat }) {
 		style: { display: "grid", gridTemplateColumns: "minmax(0, 1fr) auto", alignItems: "center", gap: "2px 8px", minWidth: 0 },
 		children: [
 			jsx("span", { style: { ...UI.meta, color: "var(--ui-text-secondary)", overflowWrap: "anywhere" }, children: label }, "label"),
-			jsx("span", {
+			jsxs("span", {
 				style: { ...UI.num, fontSize: "0.75rem", fontWeight: 600, color: "var(--ui-text-primary)", textAlign: "end", whiteSpace: "nowrap" },
-				children: r == null ? "—" : `${fmtPct(r)} ${t("left")}`,
+				children: [r == null ? "—" : `${fmtPct(r)} ${t("left")}`, forecastOn ? jsx(ForecastMarker, { w }) : null],
 			}, "value"),
 			jsx("span", { style: { gridColumn: "1 / -1" }, children: jsx(WindowBar, { r, tone }) }, "bar"),
 			// Shown in both pane-detail modes: "% left" is hard to act on
@@ -2110,7 +2162,7 @@ function WindowTile({ w, resetFormat }) {
 }
 
 // One provider card: header (logo, name, health dot, plan pill), one compact
-// bar row per window, then forecasts, the used-% history chart and detail
+// bar row per window with its forecast, then the used-% history chart and detail
 // lines. Unavailable providers render as a muted compact card.
 function ProviderRow({ id, provider, monitor, page = false, headerExtra, special }) {
 	const t = useQT();
@@ -2119,6 +2171,7 @@ function ProviderRow({ id, provider, monitor, page = false, headerExtra, special
 	// their reset times, except OpenRouter's essential key/wallet scope details.
 	const paneDetail = useValue(paneDetailAtom);
 	const dense = paneDetail !== "clean";
+	const forecastOn = useValue(quotaForecastAtom);
 	const reason = provider ? provider.unavailable_reason : "no-data";
 	const details = asList(provider && provider.details);
 	const facts = accountFacts(provider);
@@ -2176,16 +2229,11 @@ function ProviderRow({ id, provider, monitor, page = false, headerExtra, special
 	}
 
 	const tone = providerTone(provider);
-	const forecasts = monitor
-		? windows
-				.map((w) => ({ w, forecast: forecastFor(burnFor(monitor.burnMap, id, provider, w.label), w, monitor.nowSec) }))
-				.filter((f) => f.forecast)
-		: [];
 	const series = monitor && monitor.history
 		? windows.map((w, i) => ({
 				label: w.label || "window",
 				color: SERIES_COLORS[i % SERIES_COLORS.length],
-				points: historyFor(monitor.history, id, provider, w.label),
+				points: historyFor(monitor.history, id, provider, w),
 			}))
 		: [];
 	const detailLines = details.filter(
@@ -2228,27 +2276,7 @@ function ProviderRow({ id, provider, monitor, page = false, headerExtra, special
 				? jsx("div", {
 						"data-windows": true,
 						style: { display: "grid", gridTemplateColumns: page ? "repeat(auto-fill, minmax(180px, 1fr))" : "minmax(0, 1fr)", gap: "8px 16px" },
-						children: windows.map((w, i) => jsx(WindowTile, { w, resetFormat }, `${id}-w-${i}`)),
-					})
-				: null,
-			// Agent monitor extras: burn rate / "fills before reset" per window and
-			// the used-% history. Absent without a monitor payload.
-			forecasts.length
-				? jsx("div", {
-						style: { ...UI.col, gap: 3, borderTop: "1px solid var(--ui-stroke-tertiary)", paddingTop: 8 },
-						children: forecasts.map(({ w, forecast }, i) =>
-							// Route page: label left, forecast right. Docked pane: stacked,
-							// so a long forecast never squeezes the window name.
-							jsxs("div", {
-								style: page
-									? { display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 12, minWidth: 0 }
-									: { ...UI.col, gap: 0 },
-								children: [
-									jsx("span", { style: { ...UI.meta, color: "var(--ui-text-secondary)", ...UI.ellipsis }, children: w.label || "window" }),
-									jsx("div", { style: page ? { minWidth: 0, textAlign: "end" } : { minWidth: 0 }, children: jsx(ForecastLine, { forecast }) }),
-								],
-							}, `${id}-f-${i}`),
-						),
+						children: windows.map((w, i) => jsx(WindowTile, { w, resetFormat, forecastOn }, `${id}-w-${i}`)),
 					})
 				: null,
 			series.length ? jsx(HistoryChart, { series, label: t("historyCaption") }) : null,
@@ -2699,9 +2727,7 @@ function QuotaPane({ page = false } = {}) {
 			group.entries.push(entry);
 			group.hasData = group.hasData || Boolean(isConfigured(entry[1]));
 		}
-		const monitorExtras = showForecast
-			? { burnMap: monitorBurnMap(mon.snapshot, history), history, nowSec: Date.now() / 1000 }
-			: null;
+		const monitorExtras = showForecast ? { history } : null;
 		// The announcement belongs to the Codex provider as a whole, so it is
 		// rendered once here instead of prefixing every account card.
 		const special =
@@ -3245,64 +3271,26 @@ function usageSummary(usage, nowMs = Date.now()) {
 	return { today: todayCost, mtd, last7, todayTokens: finiteNumber(asObject(todayUsage.totals).tokens) };
 }
 
-function burnKey(provider, window) {
-	return `${provider}|${window}`;
+function canonicalWindowLabel(labelOrWindow) {
+	const window = labelOrWindow && typeof labelOrWindow === "object" ? labelOrWindow : null;
+	if (typeof window?.key === "string" && window.key) return window.key;
+	const label = window ? window.label : labelOrWindow;
+	return String(label || "window").replace(/\s*·\s*\p{Decimal_Number}+(?:\.\p{Decimal_Number}+)?\s*\/\s*\p{Decimal_Number}+(?:\.\p{Decimal_Number}+)?\s+left$/iu, "");
 }
 
-/** History burn (has fills_before_reset/reset) overlaid by the fresher live burn. */
-function monitorBurnMap(snapshot, history) {
-	const map = new Map();
-	for (const source of [asList(history && history.burn), asList(snapshot && snapshot.live && snapshot.live.burn)]) {
-		for (const b of source) {
-			if (!b || !b.provider || !b.window) continue;
-			const key = burnKey(b.provider, b.window);
-			map.set(key, { ...(map.get(key) || {}), ...b });
-		}
-	}
-	return map;
-}
-
-function providerKeys(pid, provider) {
-	const keys = [pid];
-	const account = provider && (provider.account_key || provider.account_id);
-	if (account) keys.push(`${baseProviderId(pid)}#${account}`, `${baseProviderId(pid)}:${account}`);
-	return keys;
-}
-
-function burnFor(map, pid, provider, label) {
-	if (!map) return null;
-	for (const key of providerKeys(pid, provider)) {
-		const hit = map.get(burnKey(key, label));
-		if (hit) return hit;
-	}
-	return null;
-}
-
-function historyFor(history, pid, provider, label) {
-	const keys = providerKeys(pid, provider);
-	const hit = asList(history && history.history).find((h) => h && keys.includes(h.provider) && h.window === label);
-	return hit ? asList(hit.points).filter((p) => Array.isArray(p) && finiteNumber(p[0]) != null && finiteNumber(p[1]) != null) : [];
-}
-
-/** Burn rate + "fills before reset" forecast for one quota window. */
-function forecastFor(burn, window, nowSec = Date.now() / 1000) {
-	if (!burn) return null;
-	const perHour = finiteNumber(burn.per_hour);
-	if (perHour == null) return null;
-	const used = finiteNumber(window && window.used_percent) ?? finiteNumber(burn.used) ?? 0;
-	const reset = isoToSeconds(window && window.reset_at) ?? isoToSeconds(burn.reset);
-	let eta = finiteNumber(burn.eta_full);
-	if (eta == null && perHour > 0) eta = nowSec + ((100 - used) / perHour) * 3600;
-	const fills = perHour > 0 && used < 100 && eta != null && (typeof burn.fills_before_reset === "boolean" ? burn.fills_before_reset : reset == null || eta < reset);
-	return {
-		perHour,
-		eta,
-		reset,
-		fills,
-		soon: fills && eta - nowSec < 3600,
-		inSeconds: eta != null ? Math.max(0, eta - nowSec) : null,
-		marginSeconds: fills && reset != null ? reset - eta : null,
-	};
+function historyFor(history, pid, provider, labelOrWindow) {
+	const id = provider?.account_id || provider?.id;
+	const account = typeof id === "string" ? id.trim() : "";
+	if (pid === "openai-codex" && !account) return []; // Legacy identity-less history is ambiguous.
+	const ambiguous = (value) => /(?:^__invalid-|#[0-9]+$)/.test(value.trim());
+	if (ambiguous(pid.slice(pid.indexOf(":") + 1)) || ambiguous(account)) return [];
+	const key = pid === baseProviderId(pid) && account ? `${pid}:${account}` : pid;
+	const label = canonicalWindowLabel(labelOrWindow);
+	return asList(history && history.history)
+		.filter((h) => h && key === h.provider && (h.window === label || canonicalWindowLabel(h.window) === label))
+		.flatMap((h) => asList(h.points))
+		.filter((p) => Array.isArray(p) && finiteNumber(p[0]) != null && finiteNumber(p[1]) != null)
+		.sort((a, b) => a[0] - b[0]);
 }
 
 /** "work is nearly full, home has room" — several accounts of one provider. */
@@ -3403,11 +3391,10 @@ function monitorNotifications(input, prev, nowSec = Date.now() / 1000) {
 					push("quota", key, tr("notifyQuotaTitle", Math.round(used)), `${name} · ${w.label || "window"}${when}`);
 				}
 			}
-			const burn = burnFor(input && input.burnMap, pid, p, w.label);
-			const f = forecastFor(burn, w, nowSec);
-			if (f && f.soon && !state.soon[key]) {
+			const fill = forecastFill(windowForecast(w, nowSec * 1000), nowSec * 1000);
+			if (fill != null && used < 100 && fill < 3600 && !state.soon[key]) {
 				state.soon[key] = true;
-				if (on("quota")) push("soon", key, tr("notifySoonTitle"), `${name} · ${w.label || "window"} — ${tr("notifySoonBody", fmtSpan(f.inSeconds))}`);
+				if (on("quota")) push("soon", key, tr("notifySoonTitle"), `${name} · ${w.label || "window"} — ${tr("notifySoonBody", fmtSpan(fill))}`);
 			}
 		}
 	}
@@ -3544,7 +3531,7 @@ function notifierStorageKey(scope) {
 }
 
 /** Apply the rules for one poll and post the OS notifications. Returns them. */
-function runMonitorNotifier(scope, providers, snapshot, history) {
+function runMonitorNotifier(scope, providers, snapshot) {
 	if (!CTX || !scope || !asMonitorPayload(snapshot)) return [];
 	const runKey = `${scope.connectionId}|${scope.profile}`;
 	if (_lastNotifierRun && _lastNotifierRun.key === runKey && _lastNotifierRun.snapshot === snapshot && _lastNotifierRun.providers === providers) return [];
@@ -3563,7 +3550,6 @@ function runMonitorNotifier(scope, providers, snapshot, history) {
 		{
 			providers,
 			snapshot,
-			burnMap: monitorBurnMap(snapshot, history),
 			settings,
 			budget: { daily: budgetDailyAtom.get(), monthly: budgetMonthlyAtom.get() },
 			context: {
@@ -4556,21 +4542,6 @@ function KanbanView({ mon }) {
 
 // ---- Quota view additions ----
 
-function ForecastLine({ forecast }) {
-	const t = useQT();
-	if (!forecast) return null;
-	const rate = forecast.perHour;
-	const rateText = t("burnRate", `${rate >= 0 ? "+" : ""}${fmtNum(rate, Math.abs(rate) < 10 ? 1 : 0)}`);
-	let text;
-	let color = "var(--ui-text-tertiary)";
-	if (rate <= 0) text = t("burnFlat");
-	else if (forecast.fills) {
-		text = `${rateText} · ${t("fillsIn", fmtSpan(forecast.inSeconds))}${forecast.marginSeconds != null ? ` · ${t("beforeReset", fmtSpan(forecast.marginSeconds))}` : ""}`;
-		color = forecast.soon ? toneColor("bad") : toneColor("warn");
-	} else text = `${rateText} · ${t("noFillBeforeReset")}`;
-	return jsx("div", { style: { fontSize: "0.6875rem", color, ...UI.num }, "data-forecast": forecast.fills ? "fills" : "ok", children: text });
-}
-
 function AccountHints({ providers }) {
 	const t = useQT();
 	const hints = accountRoomHints(providers);
@@ -4734,7 +4705,7 @@ function agentRowAction(row) {
 const QUOTA_CHIP_ALERT_USED = 85;
 
 /** Most urgent reset / fill for one provider's windows, or null. Pure. */
-function quotaChipAlert(pid, provider, burnMap, nowSec = Date.now() / 1000) {
+function quotaChipAlert(provider, showForecast, nowSec = Date.now() / 1000) {
 	if (!provider || provider.unavailable_reason || provider.display_stale) return null;
 	let reset = null;
 	let full = null;
@@ -4746,8 +4717,8 @@ function quotaChipAlert(pid, provider, burnMap, nowSec = Date.now() / 1000) {
 			const seconds = resetSec - nowSec;
 			if (!reset || used > reset.used || (used === reset.used && seconds < reset.seconds)) reset = { window: w.label || "", used, seconds };
 		}
-		const f = forecastFor(burnFor(burnMap, pid, provider, w.label), w, nowSec);
-		if (f && f.fills && f.inSeconds != null && (!full || f.inSeconds < full.seconds)) full = { window: w.label || "", seconds: f.inSeconds, soon: Boolean(f.soon) };
+		const fill = showForecast ? forecastFill(windowForecast(w, nowSec * 1000), nowSec * 1000) : null;
+		if (used < 100 && fill != null && (!full || fill < full.seconds)) full = { window: w.label || "", seconds: fill, soon: fill < 3600 };
 	}
 	if (!reset && !full) return null;
 	return {
@@ -4773,13 +4744,12 @@ function chipAlertAria(alert) {
 	return [alert.reset ? ` · ${tr("popoverReset", alert.reset.text)}` : "", alert.full ? ` · ${tr("fillsIn", alert.full.text)}` : ""].join("");
 }
 
-/** `(pid, provider) → alert` bound to the shared snapshot's live burn. */
+/** `(pid, provider) → alert` using the quota window’s own forecast. */
 function useQuotaChipAlerts() {
 	const on = useValue(quotaAlertsAtom);
 	const mon = useMonitor();
 	const nowMs = useNow(30_000);
-	const burnMap = on && mon.snapshot ? monitorBurnMap(mon.snapshot, null) : null;
-	return (pid, provider) => (on ? quotaChipAlert(pid, provider, burnMap, nowMs / 1000) : null);
+	return (_pid, provider) => (on ? quotaChipAlert(provider, Boolean(mon.snapshot), nowMs / 1000) : null);
 }
 
 function ChipAlert({ alert }) {
@@ -5456,7 +5426,7 @@ function ContextChip() {
 
 // ---- quota card ----
 
-function QuotaCardWindow({ w, nowMs }) {
+function QuotaCardWindow({ w, nowMs, forecastOn }) {
 	const t = useQT();
 	const r = remainingPct(w);
 	const tone = toneForRemaining(r);
@@ -5470,7 +5440,7 @@ function QuotaCardWindow({ w, nowMs }) {
 		style: { display: "grid", gridTemplateColumns: "minmax(0, 1fr) auto", alignItems: "center", gap: "2px 8px", minWidth: 0 },
 		children: [
 			jsx("span", { style: { ...UI.meta, color: "var(--ui-text-secondary)", ...UI.ellipsis }, children: label }, "label"),
-			jsx("span", { style: { ...UI.num, fontSize: "0.6875rem", fontWeight: 600, color: "var(--ui-text-primary)", whiteSpace: "nowrap" }, children: r == null ? "—" : fmtPct(r) }, "value"),
+			jsxs("span", { style: { ...UI.num, fontSize: "0.6875rem", fontWeight: 600, color: "var(--ui-text-primary)", whiteSpace: "nowrap" }, children: [r == null ? "—" : fmtPct(r), forecastOn ? jsx(ForecastMarker, { w, nowMs }) : null] }, "value"),
 			jsx("span", { style: { gridColumn: "1 / -1" }, children: jsx(WindowBar, { r, tone }) }, "bar"),
 			reset ? jsx("span", { style: { ...UI.tiny, ...UI.num, gridColumn: "1 / -1", lineHeight: 1.1 }, children: `↻ ${reset}` }, "reset") : null,
 		],
@@ -5482,10 +5452,8 @@ function QuotaCard({ close }) {
 	const { data } = useQuota();
 	// Formatters follow the payload's configured timezone.
 	noteDataTimeZone(data);
-	const mon = useMonitor();
 	const forecastOn = useValue(quotaForecastAtom);
 	const nowMs = useNow(30_000);
-	const burnMap = mon.snapshot ? monitorBurnMap(mon.snapshot, null) : null;
 	// Same visibility rule as the status bar: a failed saved account keeps its
 	// slot (with its reason) so every account is reachable here without any
 	// selection; only never-configured rows stay hidden.
@@ -5506,11 +5474,6 @@ function QuotaCard({ close }) {
 		children: entries.length
 			? entries.map(([pid, p], i) => {
 					const windows = asWindowList(p.windows);
-					const forecasts = forecastOn
-						? windows
-								.map((w) => ({ w, f: forecastFor(burnFor(burnMap, pid, p, w.label), w, nowMs / 1000) }))
-								.filter((x) => x.f)
-						: [];
 					const balances = accountFacts(p).balances;
 					return jsxs("div", {
 						"data-card-provider": pid,
@@ -5532,19 +5495,9 @@ function QuotaCard({ close }) {
 								? jsx("span", { "data-card-unavailable": "", style: { ...UI.meta, overflowWrap: "anywhere" }, children: t("unavailable", p.unavailable_reason) })
 								: null,
 							windows.length
-								? jsx("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(116px, 1fr))", gap: "6px 12px" }, children: windows.map((w, j) => jsx(QuotaCardWindow, { w, nowMs }, `${w.label}-${j}`)) })
+								? jsx("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(116px, 1fr))", gap: "6px 12px" }, children: windows.map((w, j) => jsx(QuotaCardWindow, { w, nowMs, forecastOn }, `${w.label}-${j}`)) })
 								: null,
 							balances.length ? jsx("span", { style: UI.meta, children: balances.map((b) => balanceText(b)).join(" · ") }) : null,
-							...forecasts.map(({ w, f }, j) =>
-								jsxs("div", {
-									"data-card-forecast": w.label,
-									style: { display: "flex", alignItems: "baseline", gap: 6, minWidth: 0 },
-									children: [
-										jsx("span", { style: { ...UI.faint, flexShrink: 0, maxWidth: 96, ...UI.ellipsis }, children: w.label }),
-										jsx(ForecastLine, { forecast: f }),
-									],
-								}, `f-${j}`),
-							),
 						],
 					}, `${pid}-${i}`);
 				})
@@ -7446,11 +7399,10 @@ const I18N_EN = {
 	cardWhat_blocked: "blocked",
 	cardWhat_review: "is waiting for review",
 	cardWhat_failing: "failing",
-	burnRate: (rate) => `${rate}%/h`,
-	burnFlat: "no change in the last 2 h",
 	fillsIn: (span) => `full in ~${span}`,
-	beforeReset: (span) => `${span} before reset`,
-	noFillBeforeReset: "won't fill before reset",
+	forecastSpan: (span) => `Pace measured over: ${span}`,
+	forecastSafe: (rate) => `Safe pace to reset: ${rate}`,
+	forecastObserved: (stamp) => `Last reading: ${stamp}`,
 	accountHint: (full, used, room) => `${full} is at ${used}% · ${room} has room`,
 	accountHintBody: (window, left, room) => `${window}: ${left}% left on ${room}`,
 	chipWorking: (n) => `${n} working`,
@@ -7886,11 +7838,10 @@ const I18N_TR = {
 	cardWhat_blocked: "bloklandı",
 	cardWhat_review: "inceleme bekliyor",
 	cardWhat_failing: "hata verdi",
-	burnRate: (rate) => `%${rate}/sa`,
-	burnFlat: "son 2 saatte değişmedi",
 	fillsIn: (span) => `~${span} içinde dolar`,
-	beforeReset: (span) => `sıfırlanmaya ${span} kala`,
-	noFillBeforeReset: "sıfırlanmadan dolmaz",
+	forecastSpan: (span) => `Ölçüm süresi: ${span}`,
+	forecastSafe: (rate) => `Sıfırlamaya kadar güvenli hız: ${rate}`,
+	forecastObserved: (stamp) => `Son ölçüm: ${stamp}`,
 	accountHint: (full, used, room) => `${full} %${used} doldu · ${room} hesabında yer var`,
 	accountHintBody: (window, left, room) => `${window}: ${room} hesabında %${left} kaldı`,
 	chipWorking: (n) => `${n} çalışıyor`,
@@ -8348,11 +8299,10 @@ const I18N_DE = {
 	cardWhat_blocked: "blockiert",
 	cardWhat_review: "wartet auf Prüfung",
 	cardWhat_failing: "schlägt fehl",
-	burnRate: (rate) => `${rate}\u00a0%/Std.`,
-	burnFlat: "keine Änderung in den letzten 2 Std.",
 	fillsIn: (span) => `voll in ~${span}`,
-	beforeReset: (span) => `${span} vor dem Reset`,
-	noFillBeforeReset: "wird vor dem Reset nicht voll",
+	forecastSpan: (span) => `Verbrauch gemessen über: ${span}`,
+	forecastSafe: (rate) => `Sichere Rate bis zum Reset: ${rate}`,
+	forecastObserved: (stamp) => `Letzter Messwert: ${stamp}`,
 	accountHint: (full, used, room) => `${full} liegt bei ${used}\u00a0% · ${room} hat Luft`,
 	accountHintBody: (window, left, room) => `${window}: ${left}\u00a0% übrig bei ${room}`,
 	chipWorking: (n) => `${n} arbeiten`,
@@ -8788,11 +8738,10 @@ const I18N_ES = {
 	cardWhat_blocked: "bloqueada",
 	cardWhat_review: "espera revisión",
 	cardWhat_failing: "falla",
-	burnRate: (rate) => `${rate}\u00a0%/h`,
-	burnFlat: "sin cambios en las últimas 2 h",
 	fillsIn: (span) => `lleno en ~${span}`,
-	beforeReset: (span) => `${span} antes del restablecimiento`,
-	noFillBeforeReset: "no se llenará antes del restablecimiento",
+	forecastSpan: (span) => `Ritmo medido durante: ${span}`,
+	forecastSafe: (rate) => `Ritmo seguro hasta el reinicio: ${rate}`,
+	forecastObserved: (stamp) => `Última medición: ${stamp}`,
 	accountHint: (full, used, room) => `${full} está al ${used}\u00a0% · ${room} tiene margen`,
 	accountHintBody: (window, left, room) => `${window}: queda ${left}\u00a0% en ${room}`,
 	chipWorking: (n) => `${n} trabajando`,
@@ -9228,11 +9177,10 @@ const I18N_FR = {
 	cardWhat_blocked: "bloquée",
 	cardWhat_review: "attend une revue",
 	cardWhat_failing: "en échec",
-	burnRate: (rate) => `${rate}\u00a0%/h`,
-	burnFlat: "aucun changement ces 2 dernières heures",
 	fillsIn: (span) => `plein dans ~${span}`,
-	beforeReset: (span) => `${span} avant la réinitialisation`,
-	noFillBeforeReset: "ne sera pas plein avant la réinitialisation",
+	forecastSpan: (span) => `Rythme mesuré sur: ${span}`,
+	forecastSafe: (rate) => `Rythme tenable avant la réinitialisation: ${rate}`,
+	forecastObserved: (stamp) => `Dernière mesure: ${stamp}`,
 	accountHint: (full, used, room) => `${full} est à ${used}\u00a0% · ${room} a de la marge`,
 	accountHintBody: (window, left, room) => `${window} : ${left}\u00a0% restant sur ${room}`,
 	chipWorking: (n) => `${n} en cours`,
@@ -9668,11 +9616,10 @@ const I18N_RU = {
 	cardWhat_blocked: "заблокирована",
 	cardWhat_review: "ждёт проверки",
 	cardWhat_failing: "с ошибками",
-	burnRate: (rate) => `${rate}\u00a0%/ч`,
-	burnFlat: "без изменений за 2 ч",
 	fillsIn: (span) => `заполнится через ~${span}`,
-	beforeReset: (span) => `за ${span} до сброса`,
-	noFillBeforeReset: "не заполнится до сброса",
+	forecastSpan: (span) => `Темп за: ${span}`,
+	forecastSafe: (rate) => `Безопасный темп до сброса: ${rate}`,
+	forecastObserved: (stamp) => `Последний замер: ${stamp}`,
 	accountHint: (full, used, room) => `${full}: ${used}\u00a0% · у ${room} есть запас`,
 	accountHintBody: (window, left, room) => `${window}: у ${room} осталось ${left}\u00a0%`,
 	chipWorking: (n) => `работают: ${n}`,
@@ -10108,11 +10055,10 @@ const I18N_JA = {
 	cardWhat_blocked: "ブロック中",
 	cardWhat_review: "レビュー待ち",
 	cardWhat_failing: "失敗中",
-	burnRate: (rate) => `${rate}%/時`,
-	burnFlat: "直近 2 時間で変化なし",
 	fillsIn: (span) => `約 ${span}で上限`,
-	beforeReset: (span) => `リセットの ${span}前`,
-	noFillBeforeReset: "リセットまでに上限に達しない",
+	forecastSpan: (span) => `ペースの計測期間: ${span}`,
+	forecastSafe: (rate) => `リセットまでの安全なペース: ${rate}`,
+	forecastObserved: (stamp) => `最終計測: ${stamp}`,
 	accountHint: (full, used, room) => `${full} は ${used}% · ${room} に余裕あり`,
 	accountHintBody: (window, left, room) => `${window}: ${room} は残り ${left}%`,
 	chipWorking: (n) => `${n} 作業中`,
@@ -10548,11 +10494,10 @@ const I18N_ZH = {
 	cardWhat_blocked: "受阻",
 	cardWhat_review: "等待审核",
 	cardWhat_failing: "失败",
-	burnRate: (rate) => `${rate}%/小时`,
-	burnFlat: "最近 2 小时无变化",
 	fillsIn: (span) => `约 ${span}后用满`,
-	beforeReset: (span) => `比重置早 ${span}`,
-	noFillBeforeReset: "重置前不会用满",
+	forecastSpan: (span) => `速率测量时长: ${span}`,
+	forecastSafe: (rate) => `重置前的安全速率: ${rate}`,
+	forecastObserved: (stamp) => `最近测量: ${stamp}`,
 	accountHint: (full, used, room) => `${full} 已用 ${used}% · ${room} 还有余量`,
 	accountHintBody: (window, left, room) => `${window}：${room} 剩余 ${left}%`,
 	chipWorking: (n) => `${n} 工作中`,
@@ -10988,11 +10933,10 @@ const I18N_ZH_HANT = {
 	cardWhat_blocked: "受阻",
 	cardWhat_review: "等待審核",
 	cardWhat_failing: "失敗",
-	burnRate: (rate) => `${rate}%/小時`,
-	burnFlat: "最近 2 小時無變化",
 	fillsIn: (span) => `約 ${span}後用滿`,
-	beforeReset: (span) => `比重設早 ${span}`,
-	noFillBeforeReset: "重設前不會用滿",
+	forecastSpan: (span) => `速率量測時長: ${span}`,
+	forecastSafe: (rate) => `重設前的安全速率: ${rate}`,
+	forecastObserved: (stamp) => `最近量測: ${stamp}`,
 	accountHint: (full, used, room) => `${full} 已用 ${used}% · ${room} 還有餘量`,
 	accountHintBody: (window, left, room) => `${window}：${room} 剩餘 ${left}%`,
 	chipWorking: (n) => `${n} 工作中`,
@@ -11428,11 +11372,10 @@ const I18N_AR = {
 	cardWhat_blocked: "محظورة",
 	cardWhat_review: "بانتظار المراجعة",
 	cardWhat_failing: "تفشل",
-	burnRate: (rate) => `${rate}%/ساعة`,
-	burnFlat: "لا تغيير في آخر ساعتين",
 	fillsIn: (span) => `تمتلئ خلال ~${span}`,
-	beforeReset: (span) => `قبل الإعادة بـ ${span}`,
-	noFillBeforeReset: "لن تمتلئ قبل الإعادة",
+	forecastSpan: (span) => `مدة قياس الوتيرة: ${span}`,
+	forecastSafe: (rate) => `الوتيرة الآمنة حتى إعادة الضبط: ${rate}`,
+	forecastObserved: (stamp) => `آخر قياس: ${stamp}`,
 	accountHint: (full, used, room) => `${full} عند ${used}% · ${room} فيه متسع`,
 	accountHintBody: (window, left, room) => `${window}: متبقٍ ${left}% في ${room}`,
 	chipWorking: (n) => `يعمل ${n}`,

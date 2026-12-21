@@ -393,6 +393,15 @@ class CodexAccountsTests(unittest.TestCase):
         self.assertEqual(accounts[0].windows[1].label, "5.3 Codex Spark · Weekly")
         self.assertIsNotNone(accounts[1].windows[0].reset_at)
         self.assertEqual(http.call_count, 2)
+        self.assertTrue(all(account.account_id for account in accounts))
+        self.assertNotEqual(accounts[0].account_id, accounts[1].account_id)
+        # Same account with a different token and position: forecasts still
+        # attach to the same account, not to the cache slot or display label.
+        changed = auth_modules([{"access_token": b}, {"access_token": duplicate}])
+        with mock.patch.dict(sys.modules, changed), mock_http(side_effect=get):
+            refreshed = builtin._fetch_codex_with_models()
+        self.assertEqual([r.account_id for r in refreshed.accounts if isinstance(r, type(result))],
+                         [accounts[1].account_id, accounts[0].account_id])
 
         self.assertEqual(result.windows, [])  # no cross-account percentage total
         serialized = json.dumps(dataclasses.asdict(result))
