@@ -13,7 +13,6 @@ import os
 import sqlite3
 import sys
 import tempfile
-import types
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
@@ -538,8 +537,8 @@ class GrokChromeWireTests(unittest.TestCase):
             grok,
             "load_chrome_grok_cookies",
             side_effect=ChromeCookieError("chrome-tcc-denied"),
-        ), mock.patch.object(grok, "_hermes_xai_access_token", return_value=None):
-            res = grok.fetch_grok_quota()
+        ):
+            res = grok._fetch_browser_quota()
         self.assertEqual(res.unavailable_reason, "chrome-tcc-denied")
         self.assertEqual(res.windows, [])
 
@@ -554,108 +553,18 @@ class GrokChromeWireTests(unittest.TestCase):
             cookies = grok._load_cookies()
         self.assertEqual(cookies, "ff=1")
 
-    def test_token_from_auth_json_reads_provider_state(self):
-        from quota_providers import grok
-
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as fh:
-            json.dump(
-                {"providers": {"xai-oauth": {"tokens": {"access_token": "provider-token"}}}},
-                fh,
-            )
-            path = fh.name
-        try:
-            self.assertEqual(grok._token_from_auth_json(path), "provider-token")
-        finally:
-            os.unlink(path)
-
-    def test_token_from_auth_json_reads_credential_pool(self):
-        from quota_providers import grok
-
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as fh:
-            json.dump(
-                {"credential_pool": {"xai-oauth": [{"access_token": "pool-token"}]}},
-                fh,
-            )
-            path = fh.name
-        try:
-            self.assertEqual(grok._token_from_auth_json(path), "pool-token")
-        finally:
-            os.unlink(path)
-
-    def test_hermes_xai_access_token_falls_back_to_legacy_reader(self):
-        from quota_providers import grok
-
-        auth_xai = types.ModuleType("hermes_cli.auth_xai")
-        auth_xai._read_xai_oauth_tokens = mock.Mock(side_effect=RuntimeError("unavailable"))
-        auth = types.ModuleType("hermes_cli.auth")
-        auth._read_xai_oauth_tokens = mock.Mock(
-            return_value={"tokens": {"access_token": "legacy-token"}}
-        )
-        with mock.patch.dict(
-            sys.modules,
-            {"hermes_cli.auth_xai": auth_xai, "hermes_cli.auth": auth},
-        ):
-            self.assertEqual(grok._hermes_xai_access_token(), "legacy-token")
-        auth_xai._read_xai_oauth_tokens.assert_called_once_with()
-        auth._read_xai_oauth_tokens.assert_called_once_with()
-
-    def test_hermes_xai_access_token_falls_back_to_auth_json(self):
-        from quota_providers import grok
-
-        auth_xai = types.ModuleType("hermes_cli.auth_xai")
-        auth_xai._read_xai_oauth_tokens = mock.Mock(side_effect=RuntimeError("unavailable"))
-        auth = types.ModuleType("hermes_cli.auth")
-        auth._read_xai_oauth_tokens = mock.Mock(side_effect=RuntimeError("unavailable"))
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
-            os.environ, {"HERMES_HOME": tmp}, clear=False
-        ), mock.patch.dict(
-            sys.modules,
-            {"hermes_cli.auth_xai": auth_xai, "hermes_cli.auth": auth},
-        ):
-            Path(tmp, "auth.json").write_text(
-                json.dumps(
-                    {"providers": {"xai-oauth": {"tokens": {"access_token": "file-token"}}}}
-                ),
-                encoding="utf-8",
-            )
-            self.assertEqual(grok._hermes_xai_access_token(), "file-token")
-
-    def test_fetch_grok_grpc_sets_bearer_header(self):
-        from quota_providers import grok
-
-        captured = {}
-        response = mock.MagicMock()
-        response.__enter__.return_value = response
-        response.read.return_value = b""
-
-        def opener(req, timeout=None):  # noqa: ANN001, ARG001
-            captured["request"] = req
-            return response
-
-        with mock.patch.object(grok, "urlopen_no_redirect", opener):
-            grok._fetch_grok_grpc(grok._grok_grpc_headers(bearer="header-token"))
-        self.assertEqual(captured["request"].get_header("Authorization"), "Bearer header-token")
-
-    def test_oauth_primary_then_cookie_fallback_on_auth_failure(self):
+    def test_browser_billing_receives_only_cookies(self):
         from quota_providers import grok
         from quota_providers.base import QuotaResult
 
-        auth_failure = QuotaResult(label="grok", unavailable_reason="auth-failed")
-        cookie_result = QuotaResult(label="grok")
-        with mock.patch.object(grok, "_hermes_xai_access_token", return_value="oauth-token"), mock.patch.object(
-            grok, "_load_cookies", return_value="ff=1"
-        ), mock.patch.object(
-            grok, "_fetch_grok_grpc", side_effect=[auth_failure, cookie_result]
+        expected = QuotaResult(label="grok")
+        with mock.patch.object(grok, "_load_cookies", return_value="ff=1"), mock.patch.object(
+            grok, "_fetch_grok_grpc", return_value=expected,
         ) as fetch_grpc, mock.patch.object(grok, "_fetch_grok_rest") as fetch_rest:
-            result = grok.fetch_grok_quota()
-
-        self.assertIs(result, cookie_result)
-        self.assertEqual(fetch_grpc.call_count, 2)
-        oauth_headers = fetch_grpc.call_args_list[0].args[0]
-        cookie_headers = fetch_grpc.call_args_list[1].args[0]
-        self.assertEqual(oauth_headers["Authorization"], "Bearer oauth-token")
-        self.assertNotIn("cookie", oauth_headers)
-        self.assertEqual(cookie_headers["cookie"], "ff=1")
+            self.assertIs(grok._fetch_browser_quota(), expected)
+        headers = fetch_grpc.call_args.args[0]
+        self.assertEqual(headers["cookie"], "ff=1")
+        self.assertNotIn("Authorization", headers)
         fetch_rest.assert_not_called()
 
 

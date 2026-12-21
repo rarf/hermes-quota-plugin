@@ -617,10 +617,12 @@ class GrokRestTests(unittest.TestCase):
         self.assertEqual(res.details, [])
 
     def test_optin_disabled_by_default(self):
-        from quota_providers import grok
+        from quota_providers import grok, xai_oauth
 
-        with mock.patch.object(grok, "_grok_enabled", return_value=False):
-            res = grok._fetch_grok_optin()
+        with mock.patch.object(xai_oauth, "_saved_rows", return_value=[]), mock.patch.object(
+            grok, "_grok_enabled", return_value=False,
+        ):
+            res = grok.fetch_grok_quota()
         self.assertEqual(res.unavailable_reason, "opt-in-disabled")
 
 

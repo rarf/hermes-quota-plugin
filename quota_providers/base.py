@@ -103,8 +103,9 @@ class QuotaResult:
     # Additional provider accounts: Claude uses QuotaAccount rows with stable IDs;
     # Codex uses nested QuotaResult records for saved-account display.
     accounts: list[Union[QuotaAccount, QuotaResult]] = field(default_factory=list)
-    # Explicit label for legacy single-account provider records (Codex).
+    # Optional identity for the primary account, separate from the provider key.
     account_label: Optional[str] = None
+    account_id: Optional[str] = None
 
     def has_data(self) -> bool:
         return (

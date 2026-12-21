@@ -13,8 +13,8 @@ PLUGIN_DIR="$HOME_DIR/plugins/quota"
 DESKTOP_DIR="$HOME_DIR/desktop-plugins/quota"
 
 for required in \
-  plugin.yaml __init__.py commands.py quota_cache.py codex_special_reset.py quota_providers quota_monitor \
-  skills/quota-check/SKILL.md \
+  plugin.yaml __init__.py commands.py quota_cache.py grok_refresh.py codex_special_reset.py quota_providers quota_monitor \
+  quota_providers/xai_oauth.py skills/quota-check/SKILL.md \
   desktop/plugin.js \
   scripts/hermes-home.sh scripts/hermes-config.sh; do
   [ -e "$REPO_ROOT/$required" ] || {
@@ -39,7 +39,7 @@ BACKUP_DESKTOP="$STAGE_DIR/backup-desktop"
 mkdir -p "$STAGE_PLUGIN" "$STAGE_DESKTOP"
 
 for item in \
-  plugin.yaml __init__.py commands.py quota_cache.py codex_special_reset.py quota_providers quota_monitor \
+  plugin.yaml __init__.py commands.py quota_cache.py grok_refresh.py codex_special_reset.py quota_providers quota_monitor \
   LICENSE scripts skills; do
   [ -e "$REPO_ROOT/$item" ] && cp -R "$REPO_ROOT/$item" "$STAGE_PLUGIN/"
 done
@@ -48,7 +48,7 @@ cp "$REPO_ROOT/desktop/plugin.js" "$STAGE_DESKTOP/plugin.js"
 (
   cd "$STAGE_PLUGIN"
   "$PYTHON_BIN" -m py_compile \
-    __init__.py commands.py quota_cache.py codex_special_reset.py \
+    __init__.py commands.py quota_cache.py grok_refresh.py codex_special_reset.py \
     quota_providers/*.py quota_monitor/*.py
 )
 rm -rf \

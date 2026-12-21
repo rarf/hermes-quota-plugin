@@ -72,80 +72,7 @@ def _load_cookies() -> Optional[str]:
     return load_chrome_grok_cookies()
 
 
-def _token_from_auth_json(path: str) -> Optional[str]:
-    """Read one Hermes ``xai-oauth`` access token without caching it."""
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-    except (OSError, ValueError, TypeError):
-        return None
-    if not isinstance(data, dict):
-        return None
-
-    providers = data.get("providers")
-    state = providers.get("xai-oauth") if isinstance(providers, dict) else None
-    tokens = state.get("tokens") if isinstance(state, dict) else None
-    if isinstance(tokens, dict):
-        token = tokens.get("access_token")
-        if isinstance(token, str) and token.strip():
-            return token.strip()
-
-    pool = data.get("credential_pool")
-    entries = pool.get("xai-oauth") if isinstance(pool, dict) else None
-    for entry in entries if isinstance(entries, list) else ():
-        if not isinstance(entry, dict):
-            continue
-        token = entry.get("access_token")
-        if isinstance(token, str) and token.strip():
-            return token.strip()
-    return None
-
-
-def _hermes_xai_access_token() -> Optional[str]:
-    """Read Hermes' xAI OAuth token, then the local auth-store fallbacks."""
-    for module_name in ("hermes_cli.auth_xai", "hermes_cli.auth"):
-        try:
-            module = __import__(module_name, fromlist=["_read_xai_oauth_tokens"])
-            reader = getattr(module, "_read_xai_oauth_tokens")
-            state = reader()
-            tokens = state.get("tokens") if isinstance(state, dict) else None
-            token = tokens.get("access_token") if isinstance(tokens, dict) else None
-            if isinstance(token, str) and token.strip():
-                return token.strip()
-        except Exception:
-            continue
-
-    candidates: list[str] = []
-    configured_home = os.environ.get("HERMES_HOME")
-    if configured_home:
-        candidates.append(os.path.join(configured_home, "auth.json"))
-    local_app_data = os.environ.get("LOCALAPPDATA")
-    if local_app_data:
-        candidates.append(os.path.join(local_app_data, "hermes", "auth.json"))
-    try:
-        from hermes_constants import get_hermes_home
-
-        home = os.path.abspath(str(get_hermes_home()))
-        candidates.append(os.path.join(home, "auth.json"))
-        parts = os.path.normpath(home).split(os.sep)
-        if len(parts) >= 2 and parts[-2].lower() == "profiles":
-            candidates.append(os.path.join(os.sep.join(parts[:-2]), "auth.json"))
-    except Exception:
-        pass
-
-    seen: set[str] = set()
-    for path in candidates:
-        key = os.path.normcase(os.path.abspath(path))
-        if key in seen:
-            continue
-        seen.add(key)
-        token = _token_from_auth_json(path)
-        if token:
-            return token
-    return None
-
-
-def _grok_grpc_headers(*, cookies: Optional[str] = None, bearer: Optional[str] = None) -> dict[str, str]:
+def _grok_grpc_headers(cookies: str) -> dict[str, str]:
     headers = {
         "accept": "*/*",
         "content-type": "application/grpc-web+proto",
@@ -157,10 +84,7 @@ def _grok_grpc_headers(*, cookies: Optional[str] = None, bearer: Optional[str] =
         "cache-control": "no-cache",
         "pragma": "no-cache",
     }
-    if cookies:
-        headers["cookie"] = cookies
-    if bearer:
-        headers["Authorization"] = f"Bearer {bearer}"
+    headers["cookie"] = cookies
     return headers
 
 
@@ -187,13 +111,6 @@ def _fetch_grok_grpc(headers: dict[str, str]) -> Optional[QuotaResult]:
         except Exception:
             pass
     return _parse_grok_protobuf(raw)
-
-
-def _is_grok_auth_failure(result: Optional[QuotaResult]) -> bool:
-    return bool(
-        result is not None
-        and result.unavailable_reason in {"auth-failed", "cloudflare-blocked", "http-401", "http-403"}
-    )
 
 
 def _parse_grok_protobuf(raw: bytes) -> Optional[QuotaResult]:
@@ -382,19 +299,7 @@ def _fetch_grok_rest(cookies: str) -> Optional[QuotaResult]:
     return QuotaResult(label="grok", windows=windows, plan=None, unavailable_reason=None)
 
 
-def fetch_grok_quota() -> QuotaResult:
-    # Hermes' xai-oauth bearer is the primary credential path. Only an
-    # authentication failure falls through to the browser-cookie chain below;
-    # transport and parse failures stay visible instead of masking the OAuth
-    # result with a second request.
-    token = _hermes_xai_access_token()
-    if token:
-        oauth_result = _fetch_grok_grpc(_grok_grpc_headers(bearer=token))
-        if oauth_result is None:
-            return build_unavailable("grok", "parse-pending")
-        if not _is_grok_auth_failure(oauth_result):
-            return oauth_result
-
+def _fetch_browser_quota() -> QuotaResult:
     try:
         cookies = _load_cookies()
     except ChromeCookieError as exc:
@@ -421,8 +326,7 @@ def fetch_grok_quota() -> QuotaResult:
 
 from .registry import register as _register  # noqa: E402
 
-# Grok is opt-in: reuses the Hermes xai-oauth token first, then reads the
-# grok.com cookie fallback chain. Disabled by default; enable with:
+# Browser-cookie access is opt-in. Enable it with:
 #   hermes config set plugins.entries.quota.settings.grokEnabled true
 import os as _os
 
@@ -450,10 +354,15 @@ def _grok_enabled() -> bool:
     return False
 
 
-def _fetch_grok_optin() -> Optional["QuotaResult"]:
+def fetch_grok_quota() -> QuotaResult:
+    from .xai_oauth import fetch_xai_oauth_quota
+
+    oauth = fetch_xai_oauth_quota()
+    if oauth is not None:
+        return oauth
     if not _grok_enabled():
         return build_unavailable("grok", "opt-in-disabled")
-    return fetch_grok_quota()
+    return _fetch_browser_quota()
 
 
-_register("grok")(_fetch_grok_optin)
+_register("grok")(fetch_grok_quota)

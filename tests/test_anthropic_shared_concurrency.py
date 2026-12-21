@@ -159,10 +159,9 @@ class SharedConcurrencyTests(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         package = types.ModuleType('shared_review')
         package.__path__ = [str(root)]
-        with mock.patch.dict(sys.modules, {'shared_review': package}):
+        with mock.patch.dict(sys.modules, {'shared_review': package}), tempfile.TemporaryDirectory() as directory:
             provider = importlib.import_module('shared_review.quota_providers.builtin')
             cache = importlib.import_module('shared_review.quota_cache')
-        with tempfile.TemporaryDirectory() as directory:
             now = time.time()
             at = now - 3500
             key = provider._backoff_key('synthetic')
