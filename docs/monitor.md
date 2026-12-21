@@ -35,14 +35,28 @@ is not a list of capabilities all enabled in this release.
 | Month-end spending projection | Unavailable; no projected amount rendered |
 | Sibling profiles | Not collected |
 | External CLI transcripts (Claude Code, Copilot, etc.) | Collection disabled |
-| Shared Kanban boards | Collection disabled |
-| New credential-pool metadata reads | Unavailable; monitor does not read auth.json or credential stores |
+| Shared Kanban boards | Kanban tab only, from the active profile's explicit board allowlist |
+| Saved account metadata | Separate opt-in; typed metadata only, no credential values |
 | Account priority/strategy and budget writes | Refused with `trial-read-only` |
 | Monitor agent tools | Not registered; direct calls refuse with `trial-tools-disabled` |
 
-Unavailable tabs do not enable these capabilities. Unavailable account metadata
-is not evidence of an empty credential pool. Machine-readable `trial-*` codes
-remain for compatibility with the evaluated candidate.
+The Kanban and Accounts tabs need their own opt-ins on the same backend profile:
+
+```bash
+hermes -p <profile> config set plugins.entries.quota.settings.monitorKanbanBoards '["default", "team"]'
+hermes -p <profile> config set plugins.entries.quota.settings.monitorAccountMetadata true
+```
+
+Use `[]` to disable Kanban collection. `default` names the root board; other
+entries are board slugs. The monitor does not scan for additional boards or
+include their tasks in Live. Unreadable, archived or aliased boards are reported
+as unavailable.
+
+Account inventory reads the active profile's `auth.json` and the shared root
+fallback for eligible providers. It reports typed status and priority metadata,
+without tokens, keys, raw account identifiers or labels. It does not read sibling
+profiles, refresh credentials or change their order. Unavailable metadata does
+not imply an empty pool. Machine-readable `trial-*` codes remain unchanged.
 
 These boundaries apply to the **new monitor**. Existing quota providers retain
 their own credential behavior and opt-ins; see [provider disclosures](providers.md)
@@ -64,6 +78,15 @@ remains `1`, independently of the plugin release version. Snapshot sections fail
 independently; inspect `errors` and `timings_ms` instead of interpreting missing
 data as zero activity. Recommendations are advisory and do not switch models.
 `set-budget`, `set-priority` and `set-strategy` are unavailable in this release.
+
+The CLI snapshot is a compact Desktop payload capped at 42,000 UTF-8 bytes,
+including the newline, to fit the gateway's `cli.exec` response. On busy profiles
+`truncated` reports how many list items were omitted by section; original board
+and session counts and usage totals are kept. Python callers of `snapshot()` still
+receive the full collector payload. Pass `--no-record` to `snapshot`, `history` or
+`recommend` to skip taking new samples or writing the monitor's derived cache.
+Usage covers today, the last seven days and the month to date. A missing cost
+estimate stays unknown even when token counts are available.
 
 ## Storage and estimates
 

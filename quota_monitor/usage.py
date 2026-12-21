@@ -5,17 +5,22 @@ from __future__ import annotations
 import sqlite3
 import time
 from collections import defaultdict
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import clis, trial
-from .common import cost_expr, day_of, day_range, kanban_dbs, num, profile_homes, ro, row_cost, session_costs, \
+from .common import cost_expr, day_of, day_range, kanban_dbs, kanban_source_error, num, profile_homes, ro, row_cost, session_costs, \
     table_cols, usage_cost_expr
 from .live import open_kanban_card
 
 KANBAN_CARD_CAP = 50
 FAILED_RECENT_S = 86400  # a card that failed within this long still shows as "recently failed"
+
+
+def _add_cost(bucket: Dict[str, Any], value: float, has_activity: bool) -> None:
+    if bucket["cost"] is not None:
+        bucket["cost"] = None if not value and has_activity else bucket["cost"] + value
 
 
 def usage(start: float, end: float, days: List[str], homes: Optional[List[Tuple[str, Path]]] = None,
@@ -36,12 +41,14 @@ def usage(start: float, end: float, days: List[str], homes: Optional[List[Tuple[
     totals = {"tokens": 0, "input": 0, "output": 0, "cache_read": 0, "reasoning": 0, "cost": 0.0,
               "calls": 0, "sessions": 0, "subagents": 0, "tool_calls": 0, "messages": 0}
     sessions_by_day: Dict[str, int] = defaultdict(int)
+    source_error = None
 
     for name, home in homes:
         if profile and name != profile:
             continue
         db = home / "state.db"
         if not db.exists():
+            source_error = "session-store-missing"
             continue
         try:
             with ro(db) as c:
@@ -58,30 +65,31 @@ def usage(start: float, end: float, days: List[str], homes: Optional[List[Tuple[
                     tok = r["inp"] + r["outp"]
                     cost = row_cost(r["cost"], tok, costs.get(r["session_id"]))
                     d = day_of(r["last_seen"])
+                    activity = bool(tok or r["calls"] or r["cr"] or r["rs"])
                     by_day_provider[d][prov]["tokens"] += tok
-                    by_day_provider[d][prov]["cost"] += cost
+                    _add_cost(by_day_provider[d][prov], cost, activity)
                     p = by_provider[prov]
                     p["tokens"] += tok
                     p["input"] += r["inp"]
                     p["output"] += r["outp"]
                     p["cache_read"] += r["cr"]
-                    p["cost"] += cost
+                    _add_cost(p, cost, activity)
                     p["calls"] += r["calls"]
                     p["sessions"].add((name, r["session_id"]))
                     p["mode"] = p["mode"] or r["billing_mode"]
                     m = by_model[r["model"] or "?"]
                     m["tokens"] += tok
-                    m["cost"] += cost
+                    _add_cost(m, cost, activity)
                     m["calls"] += r["calls"]
                     m["provider"] = m["provider"] or prov
                     by_profile[name]["tokens"] += tok
-                    by_profile[name]["cost"] += cost
+                    _add_cost(by_profile[name], cost, activity)
                     totals["tokens"] += tok
                     totals["input"] += r["inp"]
                     totals["output"] += r["outp"]
                     totals["cache_read"] += r["cr"]
                     totals["reasoning"] += r["rs"]
-                    totals["cost"] += cost
+                    _add_cost(totals, cost, activity)
                     totals["calls"] += r["calls"]
                 for r in c.execute(
                         """SELECT started_at, parent_session_id IS NOT NULL sub,
@@ -96,12 +104,12 @@ def usage(start: float, end: float, days: List[str], homes: Optional[List[Tuple[
                     by_profile[name]["tool_calls"] += r["tools"]
                     sessions_by_day[day_of(r["started_at"])] += 1
         except sqlite3.Error:
-            continue
+            source_error = "session-usage-unavailable"
 
     providers = sorted(by_provider, key=lambda k: -by_provider[k]["tokens"])
     return {
         # Cost is an API-price-equivalent estimate from cumulative session rows, never a bill.
-        "basis": "estimated", "billing": False,
+        "basis": "estimated", "billing": False, "available": source_error is None, "reason": source_error,
         "estimate_warning": "Costs are estimated from cumulative session records at API prices; they are not billed charges.",
         "days": days,
         "totals": totals,
@@ -120,7 +128,8 @@ def usage_today_month(homes: Optional[List[Tuple[str, Path]]] = None, today: Opt
     today = today or date.today()
     s, e, d = day_range(today, today)
     ms, me, md = day_range(today.replace(day=1), today)
-    return {"today": usage(s, e, d, homes), "month": usage(ms, me, md, homes)}
+    ws, we, wd = day_range(today - timedelta(days=6), today)
+    return {"today": usage(s, e, d, homes), "month": usage(ms, me, md, homes), "week": usage(ws, we, wd, homes)}
 
 
 def top_sessions(start: float, end: float, homes: Optional[List[Tuple[str, Path]]] = None,
@@ -143,7 +152,7 @@ def top_sessions(start: float, end: float, homes: Optional[List[Tuple[str, Path]
                            ORDER BY cost DESC LIMIT ?""" % cost_expr(), (start, end, limit)):
                     rows.append({"source": "hermes", "profile": name, "id": s["id"], "title": s["title"],
                                  "model": s["model"], "started": num(s["started_at"]), "last": num(s["last"]),
-                                 "tokens": s["tok"], "cost": s["cost"] or 0.0, "subagent": s["parent"] is not None,
+                                 "tokens": s["tok"], "cost": s["cost"] or (None if s["tok"] else 0.0), "subagent": s["parent"] is not None,
                                  "tools": s["tools"]})
         except sqlite3.Error:
             continue
@@ -151,7 +160,7 @@ def top_sessions(start: float, end: float, homes: Optional[List[Tuple[str, Path]
         rows.append({"source": s["source"], "profile": clis.SOURCES[s["source"]], "id": s["id"], "title": s["title"],
                      "model": s["model"], "started": s["started"], "last": s["last"], "tokens": s["tokens"],
                      "cost": s["cost"] or 0.0, "subagent": s["subagent"], "tools": s["calls"]})
-    rows.sort(key=lambda r: -r["cost"])
+    rows.sort(key=lambda r: (r["cost"] is None, -(r["cost"] or 0), -r["tokens"]))
     return rows[:limit]
 
 
@@ -166,18 +175,21 @@ def kanban_glance(root: Optional[Path] = None, now: Optional[float] = None,
     """{"boards": [...]}: per board the status counts + only the cards a glance needs — running, blocked,
     review, and failing / recently failed — capped per board (``truncated`` = how many were left out)."""
     now = time.time() if now is None else now
-    if not trial.SHARED_KANBAN:
+    dbs = kanban_dbs(root)
+    if not dbs:
         return {"boards": [], "available": False, "reason": trial.KANBAN_REASON}
+    root = trial.scoped_root(root)
+    cap = min(KANBAN_CARD_CAP, max(0, cap))
     out = []
-    for board, db in kanban_dbs(root):
-        if not db.exists():
+    for board, db in dbs:
+        source_error = kanban_source_error(db, root)
+        if source_error:
+            out.append({"board": board, "error": source_error})
             continue
         try:
             with ro(db) as c:
                 cols = table_cols(c, "tasks")
                 counts = {r[0]: r[1] for r in c.execute("SELECT status, count(*) FROM tasks GROUP BY status")}
-                if not counts:
-                    continue
 
                 def col(name: str) -> str:
                     return name if name in cols else "NULL AS %s" % name
@@ -188,25 +200,25 @@ def kanban_glance(root: Optional[Path] = None, now: Optional[float] = None,
                     blocked_by_kind[r[0] or "other"] += 1
                 sel = ", ".join(["id", "title", "assignee", "status", col("priority"), "created_at",
                                  col("started_at"), col("completed_at"), col("last_heartbeat_at"),
-                                 col("consecutive_failures"), col("last_failure_error"), bk])
+                                 col("consecutive_failures"), bk])
                 fail = "coalesce(consecutive_failures,0) > 0" if "consecutive_failures" in cols else "0"
                 where = ("status IN ('running','blocked','review') OR (status NOT IN ('done','archived') AND %s)"
                          " OR (status = 'done' AND %s AND coalesce(completed_at,0) >= ?)" % (fail, fail))
-                rows = [dict(r) for r in c.execute(
+                recent = now - FAILED_RECENT_S
+                total = c.execute("SELECT count(*) FROM tasks WHERE " + where, (recent,)).fetchone()[0]
+                cards = [dict(r) for r in c.execute(
                     """SELECT %s FROM tasks WHERE %s
                        ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'blocked' THEN 1 WHEN 'review' THEN 2 ELSE 3 END,
-                                coalesce(completed_at, started_at, created_at) DESC""" % (sel, where),
-                    (now - FAILED_RECENT_S,))]
-        except sqlite3.Error as e:
-            out.append({"board": board, "counts": {}, "blocked_by_kind": {}, "cards": [], "truncated": 0,
-                        "error": type(e).__name__})
+                                coalesce(completed_at, started_at, created_at) DESC LIMIT ?""" % (sel, where),
+                    (recent, cap))]
+        except sqlite3.Error:
+            out.append({"board": board, "error": "board-read-unavailable"})
             continue
-        cards = rows[:cap]
         for card in cards:
             card["board"] = board
             card["waiting_for"] = card_waiting_for(card["status"], card["block_kind"])
             card["failing"] = bool(card.get("consecutive_failures"))
             card["open"] = open_kanban_card(card["id"], board, card["title"])
         out.append({"board": board, "counts": counts, "blocked_by_kind": dict(blocked_by_kind), "cards": cards,
-                    "truncated": max(0, len(rows) - cap)})
-    return {"boards": out}
+                    "truncated": max(0, total - len(cards))})
+    return {"boards": out, "available": any("error" not in board for board in out)}

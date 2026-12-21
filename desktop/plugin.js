@@ -3099,10 +3099,10 @@ function monitorQueryKey(scope, kind) {
 	return [...MONITOR_QUERY_KEY, kind, scope ? scope.connectionId : null, scope ? scope.profile : null];
 }
 
-// argparse's answer when the gateway's quota plugin predates `monitor`.
-function isMonitorUnsupportedError(error) {
-	const text = String((error && error.message) || error || "");
-	return /invalid choice|unrecognized arguments|unknown command|no such command/i.test(text);
+// An older quota plugin rejects `monitor` itself. Other argparse errors
+// (including a rejected flag) must not turn off monitor polling.
+function isMonitorUnsupportedError(output) {
+	return /(?:invalid choice|unrecognized arguments|unknown command|no such command):?\s+["']?(?:quota\s+)?monitor(?:["']|\s|$)/i.test(output);
 }
 
 function asMonitorPayload(value) {
@@ -3112,18 +3112,27 @@ function asMonitorPayload(value) {
 }
 
 async function fetchMonitor(scope, argv) {
-	let result;
+	let output;
 	try {
-		result = await quotaCli(scope, argv, MONITOR_TIMEOUT_MS);
+		const result = await quotaCli(scope, argv, MONITOR_TIMEOUT_MS);
+		output = String(result.output ?? "");
 	} catch (error) {
-		if (isMonitorUnsupportedError(error)) return { unsupported: true };
-		throw error;
+		output = String(error?.message ?? "");
+		if (output.length < 48_000 && !/(?:^|\n)\s*\{|"monitor_version"\s*:/.test(output)) {
+			if (isMonitorUnsupportedError(output)) return { unsupported: true };
+			throw error;
+		}
 	}
 	try {
-		return parseJsonOutput(result.output || "", "monitor_version");
-	} catch {
-		// Exit 0 without a monitor payload: an older build printing help.
-		return { unsupported: true };
+		return parseJsonOutput(output, "monitor_version");
+	} catch (error) {
+		const atLimit = output.length >= 48_000;
+		if (!atLimit && !/"monitor_version"\s*:/.test(output) && isMonitorUnsupportedError(output)) {
+			return { unsupported: true };
+		}
+		const responseError = new Error(atLimit ? "The gateway truncated the monitor JSON response." : "The gateway returned invalid monitor JSON.", { cause: error });
+		responseError.code = atLimit ? "monitor-output-truncated" : "monitor-output-invalid";
+		throw responseError;
 	}
 }
 
@@ -3152,6 +3161,7 @@ function useMonitor() {
 		enabled,
 		snapshot,
 		unsupported: Boolean(enabled && raw && raw.unsupported),
+		enrollmentOff: enabled && payload?.error_code === "monitor-enrollment-off",
 		isError: Boolean(enabled && !snapshot && ((query.isError && !payload) || (payload && payload.error))),
 		isLoading: Boolean(enabled && !snapshot && !payload && !(raw && raw.unsupported) && !query.isError),
 		error: query.error,
@@ -3223,6 +3233,17 @@ function usageSummary(usage, nowMs = Date.now()) {
 	const monthPrefix = today.slice(0, 7);
 	const todayUsage = asObject(usage && usage.today);
 	const month = asObject(usage && usage.month);
+	if (usage?.week) {
+		const week = asObject(usage.week);
+		const totals = asObject(todayUsage.totals);
+		return {
+			today: todayUsage.available === false ? null : finiteNumber(totals.cost),
+			mtd: month.available === false ? null : finiteNumber(asObject(month.totals).cost),
+			todayTokens: todayUsage.available === false ? null : finiteNumber(totals.tokens),
+			last7: asList(week.daily).map((d) => ({ day: d.day, cost: week.available === false ||
+				Object.values(asObject(d.by)).some((v) => v?.cost == null) ? null : dayCost(d) })),
+		};
+	}
 	const daily = asList(month.daily).filter((d) => d && typeof d.day === "string");
 	const byDay = new Map(daily.map((d) => [d.day, dayCost(d)]));
 	const todayCost = finiteNumber(asObject(todayUsage.totals).cost) ?? byDay.get(today) ?? 0;
@@ -3849,13 +3870,16 @@ function Empty({ children }) {
 
 function MonitorNotice({ mon }) {
 	const t = useQT();
+	const wireError = ["monitor-output-truncated", "monitor-output-invalid"].includes(mon.error?.code) ? mon.error.message : null;
 	const text = !mon.enabled
 		? t("monitorOff")
-		: mon.unsupported
-			? t("monitorUnsupported")
-			: mon.isError
-				? t("monitorError")
-				: t("loading");
+		: mon.enrollmentOff
+			? t("monitorBackendOff")
+			: mon.unsupported
+				? t("monitorUnsupported")
+				: mon.isError
+					? wireError || t("monitorError")
+					: t("loading");
 	return jsx("div", {
 		className: "rounded-lg border border-dashed px-3 py-2",
 		style: { ...UI.meta, borderColor: "var(--ui-stroke-secondary)" },
@@ -3867,7 +3891,9 @@ function MonitorNotice({ mon }) {
 function SectionError({ snapshot, section }) {
 	const t = useQT();
 	const err = asObject(snapshot && snapshot.errors)[section];
-	return err ? jsx(Empty, { children: t("sectionError", section) }) : null;
+	const omitted = asObject(snapshot?.truncated)[section];
+	return err ? jsx(Empty, { children: t("sectionError", section) }) : omitted > 0
+		? jsx(Empty, { children: t("moreDetails", omitted), "data-monitor-omitted": omitted }) : null;
 }
 
 function ViewStack({ name, children }) {
@@ -4133,9 +4159,10 @@ function HealthView({ mon }) {
 	const chains = asList(health.chains).filter(Boolean);
 	const speed = asList(health.speed).filter(Boolean);
 	const counts = { bad: 0, warn: 0, good: 0, muted: 0 };
-	for (const m of models) {
-		const tone = modelTone(m.status);
-		if (tone in counts) counts[tone] += 1;
+	const modelCounts = health.model_counts ? Object.entries(health.model_counts) : models.map((m) => [m.status, 1]);
+	for (const [status, count] of modelCounts) {
+		const tone = modelTone(status);
+		if (tone in counts) counts[tone] += count;
 	}
 	// Layout A: verdict strip, then models (the evidence), then accounts, chains, speed.
 	const modelsSection = jsx(Section, {
@@ -4295,6 +4322,7 @@ function HealthView({ mon }) {
 function BudgetBar({ label, spent, limit }) {
 	const t = useQT();
 	if (!(limit > 0)) return null;
+	if (spent == null) return jsx(Empty, { children: `${label}: ${t("usageMissingCost")}` });
 	const pct = (spent / limit) * 100;
 	const tone = pct >= 100 ? "bad" : pct >= 80 ? "warn" : "good";
 	return jsxs("div", {
@@ -4368,12 +4396,13 @@ function UsageView({ mon }) {
 			sub: [s.profile || s.source, fmtTokens(s.tokens)].filter(Boolean).join(" · "),
 			pick: { sessionId: s.id, profile: s.profile, row: { id: s.id, profile: s.profile, kind: !s.source || s.source === "hermes" ? "hermes" : s.source } },
 		}));
-	const weekTotal = u.last7.reduce((sum, d) => sum + d.cost, 0);
+	const weekTotal = !u.last7.length || u.last7.some((d) => d.cost == null) ? null : u.last7.reduce((sum, d) => sum + d.cost, 0);
 	// Per-provider split of each day, where the backend has it; today's split
 	// comes from the `today` block (the month block may lag a poll behind).
-	const split = new Map(asList(month.daily).filter((d) => d && typeof d.day === "string").map((d) => [d.day, asObject(d.by)]));
+	const split = new Map(asList((usage.week || month).daily).filter((d) => d && typeof d.day === "string").map((d) => [d.day, asObject(d.by)]));
 	for (const d of asList(asObject(usage.today).daily)) if (d && typeof d.day === "string") split.set(d.day, asObject(d.by));
 	const columns = u.last7.map((d) => {
+		if (d.cost == null) return [];
 		const parts = Object.entries(split.get(d.day) || {}).map(([k, v]) => [k, finiteNumber(v && typeof v === "object" ? v.cost : v) || 0]);
 		const sum = parts.reduce((s, [, v]) => s + v, 0);
 		return parts.length && Math.abs(sum - d.cost) < 0.01 + d.cost * 0.02 ? parts : [["total", d.cost]];
@@ -4386,7 +4415,7 @@ function UsageView({ mon }) {
 		const d = new Date(`${day}T12:00:00Z`);
 		return Number.isFinite(d.getTime()) ? intl("DateTimeFormat", { weekday: "short", timeZone: "UTC" }).format(d) : day.slice(5);
 	};
-	const avg = weekTotal / 7;
+	const avg = weekTotal == null ? null : weekTotal / 7;
 	return jsxs(ViewStack, {
 		name: "usage",
 		children: [
@@ -4450,6 +4479,8 @@ function UsageView({ mon }) {
 			}),
 			jsx(TopList, { title: t("topSessions"), rows: sessions, color: "var(--ui-cyan)", onPick: (pick) => void openMonitorTarget(mon.scope, pick, snapshot) }),
 			jsx("div", { style: UI.tiny, children: t("costEstimateNote") }),
+			asObject(usage.today).available === false ? jsx(Empty, { children: t("usageStoreUnavailable") })
+				: u.today == null || u.mtd == null || weekTotal == null ? jsx(Empty, { children: t("usageMissingCost") }) : null,
 			jsx(SectionError, { snapshot, section: "usage" }),
 		],
 	});
@@ -4472,12 +4503,16 @@ function kanbanGroup(card) {
 function KanbanView({ mon }) {
 	const t = useQT();
 	const snapshot = mon.snapshot;
-	const boards = asList(asObject(snapshot.kanban).boards).filter(Boolean);
+	const kanban = asObject(snapshot.kanban);
+	const boards = asList(kanban.boards).filter(Boolean);
 	return jsxs(ViewStack, {
 		name: "kanban",
 		children: [
 			boards.length
 				? boards.map((board, bi) => {
+						if (board.error) return jsx(Section, { title: board.board, children: jsx(Empty, {
+							children: t("kanbanSourceUnavailable", board.error),
+						}) }, board.board);
 						const grouped = Object.fromEntries(KANBAN_GROUPS.map((g) => [g, []]));
 						for (const card of asList(board.cards)) {
 							const g = kanbanGroup(card);
@@ -4548,7 +4583,7 @@ function KanbanView({ mon }) {
 								: jsx(Empty, { children: t("kanbanQuiet") }),
 						}, `${board.board}-${bi}`);
 					})
-				: jsx(Empty, { children: t("noBoards") }),
+				: jsx(Empty, { children: t(kanban.available === false ? "kanbanNotEnrolled" : "noBoards") }),
 			jsx(SectionError, { snapshot, section: "kanban" }),
 		],
 	});
@@ -6196,7 +6231,7 @@ function AccountRing({ windows, size = 30 }) {
 	});
 }
 
-const ACCOUNT_STATUS_COLOR = { active: "var(--ui-green)", cooldown: "var(--ui-yellow)", exhausted: "var(--ui-red)" };
+const ACCOUNT_STATUS_COLOR = { active: "var(--ui-green)", cooldown: "var(--ui-yellow)", exhausted: "var(--ui-red)", dead: "var(--ui-red)" };
 
 // Layout A: every quota window of a saved account, in the pane's compact
 // bar grammar. Display only — showing an account never switches it.
@@ -6796,7 +6831,8 @@ function AccountsView({ page = false, initialState = null, accountsOverride = nu
 	if (!acc.data) return jsx(Empty, { children: t("loading") });
 	const data = acc.data;
 	const pools = asList(data.pools);
-	const metadataAvailable = asObject(data.metadata).available === true;
+	const metadata = asObject(data.metadata);
+	const metadataAvailable = metadata.available === true;
 	const unavailable = asList(data.unavailable);
 	const usedProviders = new Set();
 	for (const prof of asList(data.profiles)) {
@@ -6829,7 +6865,10 @@ function AccountsView({ page = false, initialState = null, accountsOverride = nu
 				children: [
 					pools.length
 						? jsx("div", { style: { ...UI.col, gap: 10 }, children: pools.map((pool) => jsx(PoolCard, { ctl, pool, nowSec, page }, poolKey(pool))) }, "pools")
-						: jsx(Empty, { children: t(metadataAvailable ? "accountsNoPools" : "accountsPoolsUnavailable") }, "none"),
+						: metadataAvailable && !metadata.reason ? jsx(Empty, { children: t("accountsNoPools") }, "none") : null,
+					metadata.reason ? jsx(Empty, { children: t(metadata.reason === "account-metadata-disabled" ? "accountsNotEnrolled"
+						: metadata.reason === "shared-account-store-unavailable" ? "accountsSharedUnavailable" : "accountsPoolsUnavailable") }, "metadata")
+						: !metadataAvailable ? jsx(Empty, { children: t("accountsPoolsUnavailable") }, "metadata") : null,
 				],
 			}, "pools"),
 			jsxs(Section, {
@@ -7236,6 +7275,15 @@ const I18N_EN = {
 	accountsPoolsSub: (n) => `${n} pool${n === 1 ? "" : "s"}`,
 	accountsNoPools: "No pooled credentials yet. Sign in below or run `hermes auth add <provider>`.",
 	accountsPoolsUnavailable: "Credential-pool metadata is unavailable here; an empty list does not mean no credentials are configured.",
+	accountsNotEnrolled: "Account inventory is off for this server profile (monitorAccountMetadata).",
+	accountsSharedUnavailable: "The shared account store could not be read; only this profile’s saved accounts are shown.",
+	accountsStatus_unknown: "unknown",
+	accountsStatus_dead: "re-login needed",
+	kanbanNotEnrolled: "No boards enabled for this server profile (monitorKanbanBoards).",
+	kanbanSourceUnavailable: (reason) => `Board unavailable (${reason}).`,
+	monitorBackendOff: "Agent Monitor is off for this server profile (monitorEnabled).",
+	usageMissingCost: "Some records have no cost estimate.",
+	usageStoreUnavailable: "Session usage could not be read for this server profile.",
 	accountsSharedPool: (n) => `shared · ${n} profiles`,
 	accountsSharedTip: (list) => `Used by: ${list}`,
 	accountsOwnPool: (owner) => `own pool · ${owner}`,
@@ -7676,6 +7724,15 @@ const I18N_TR = {
 	accountsPoolsSub: (n) => `${n} havuz`,
 	accountsNoPools: "Henüz havuzda kimlik yok. Aşağıdan giriş yap ya da `hermes auth add <sağlayıcı>` çalıştır.",
 	accountsPoolsUnavailable: "Kimlik havuzu meta verileri burada kullanılamıyor; boş liste, kimlik bilgisi yapılandırılmadığı anlamına gelmez.",
+	accountsNotEnrolled: "Bu sunucu profili için hesap envanteri kapalı (monitorAccountMetadata).",
+	accountsSharedUnavailable: "Ortak hesap deposu okunamadı. Yalnızca bu profilin kayıtlı hesapları gösteriliyor.",
+	accountsStatus_unknown: "bilinmiyor",
+	accountsStatus_dead: "yeniden giriş gerekli",
+	kanbanNotEnrolled: "Bu sunucu profili için etkin pano yok (monitorKanbanBoards).",
+	kanbanSourceUnavailable: (reason) => `Pano kullanılamıyor (${reason}).`,
+	monitorBackendOff: "Bu sunucu profili için ajan izleme kapalı (monitorEnabled).",
+	usageMissingCost: "Bazı kayıtlar için maliyet tahmini yok.",
+	usageStoreUnavailable: "Bu sunucu profilinin oturum kullanım verileri okunamadı.",
 	accountsSharedPool: (n) => `paylaşılan · ${n} profil`,
 	accountsSharedTip: (list) => `Kullananlar: ${list}`,
 	accountsOwnPool: (owner) => `kendi havuzu · ${owner}`,
@@ -8138,6 +8195,15 @@ const I18N_DE = {
 	accountsPoolsSub: (n) => `${n} ${n === 1 ? "Pool" : "Pools"}`,
 	accountsNoPools: "Noch keine Zugangsdaten im Pool. Melden Sie sich unten an oder führen Sie `hermes auth add <provider>` aus.",
 	accountsPoolsUnavailable: "Metadaten zu Zugangspools sind hier nicht verfügbar; eine leere Liste bedeutet nicht, dass keine Zugangsdaten eingerichtet sind.",
+	accountsNotEnrolled: "Die Kontoübersicht ist für dieses Serverprofil deaktiviert (monitorAccountMetadata).",
+	accountsSharedUnavailable: "Der gemeinsame Kontospeicher konnte nicht gelesen werden. Angezeigt werden nur die gespeicherten Konten dieses Profils.",
+	accountsStatus_unknown: "unbekannt",
+	accountsStatus_dead: "erneut anmelden",
+	kanbanNotEnrolled: "Für dieses Serverprofil sind keine Boards freigegeben (monitorKanbanBoards).",
+	kanbanSourceUnavailable: (reason) => `Board nicht verfügbar (${reason}).`,
+	monitorBackendOff: "Der Agent-Monitor ist für dieses Serverprofil deaktiviert (monitorEnabled).",
+	usageMissingCost: "Für einige Einträge fehlt eine Kostenschätzung.",
+	usageStoreUnavailable: "Die Sitzungsnutzung dieses Serverprofils konnte nicht gelesen werden.",
 	accountsSharedPool: (n) => `geteilt · ${n} Profile`,
 	accountsSharedTip: (list) => `Verwendet von: ${list}`,
 	accountsOwnPool: (owner) => `eigener Pool · ${owner}`,
@@ -8578,6 +8644,15 @@ const I18N_ES = {
 	accountsPoolsSub: (n) => `${n} ${n === 1 ? "pool" : "pools"}`,
 	accountsNoPools: "Aún no hay credenciales en el pool. Inicia sesión abajo o ejecuta `hermes auth add <provider>`.",
 	accountsPoolsUnavailable: "Los metadatos de los pools de credenciales no están disponibles aquí; una lista vacía no significa que no haya credenciales configuradas.",
+	accountsNotEnrolled: "El inventario de cuentas está desactivado para este perfil del servidor (monitorAccountMetadata).",
+	accountsSharedUnavailable: "No se pudo leer el almacén compartido. Solo se muestran las cuentas guardadas en este perfil.",
+	accountsStatus_unknown: "desconocido",
+	accountsStatus_dead: "vuelve a iniciar sesión",
+	kanbanNotEnrolled: "No hay tableros habilitados para este perfil del servidor (monitorKanbanBoards).",
+	kanbanSourceUnavailable: (reason) => `Tablero no disponible (${reason}).`,
+	monitorBackendOff: "El monitor de agentes está desactivado para este perfil del servidor (monitorEnabled).",
+	usageMissingCost: "Algunos registros no tienen una estimación de coste.",
+	usageStoreUnavailable: "No se pudieron leer los datos de uso de las sesiones de este perfil del servidor.",
 	accountsSharedPool: (n) => `compartido · ${n} perfiles`,
 	accountsSharedTip: (list) => `Lo usan: ${list}`,
 	accountsOwnPool: (owner) => `pool propio · ${owner}`,
@@ -9018,6 +9093,15 @@ const I18N_FR = {
 	accountsPoolsSub: (n) => `${n} ${n === 1 ? "pool" : "pools"}`,
 	accountsNoPools: "Aucun identifiant dans un pool pour l'instant. Connectez-vous ci-dessous ou lancez `hermes auth add <provider>`.",
 	accountsPoolsUnavailable: "Les métadonnées des pools d'identifiants ne sont pas disponibles ici ; une liste vide ne signifie pas qu'aucun identifiant n'est configuré.",
+	accountsNotEnrolled: "L’inventaire des comptes est désactivé pour ce profil serveur (monitorAccountMetadata).",
+	accountsSharedUnavailable: "Le registre partagé est illisible. Seuls les comptes enregistrés dans ce profil sont affichés.",
+	accountsStatus_unknown: "inconnu",
+	accountsStatus_dead: "reconnexion nécessaire",
+	kanbanNotEnrolled: "Aucun tableau n’est autorisé pour ce profil serveur (monitorKanbanBoards).",
+	kanbanSourceUnavailable: (reason) => `Tableau indisponible (${reason}).`,
+	monitorBackendOff: "Le moniteur d’agents est désactivé pour ce profil serveur (monitorEnabled).",
+	usageMissingCost: "Certains relevés ne comportent pas d’estimation de coût.",
+	usageStoreUnavailable: "Impossible de lire l’utilisation des sessions de ce profil serveur.",
 	accountsSharedPool: (n) => `partagé · ${n} profils`,
 	accountsSharedTip: (list) => `Utilisé par : ${list}`,
 	accountsOwnPool: (owner) => `pool propre · ${owner}`,
@@ -9458,6 +9542,15 @@ const I18N_RU = {
 	accountsPoolsSub: (n) => ruN(n, "пул", "пула", "пулов"),
 	accountsNoPools: "В пулах пока нет учётных данных. Войдите ниже или выполните `hermes auth add <provider>`.",
 	accountsPoolsUnavailable: "Метаданные пулов учетных данных здесь недоступны; пустой список не означает, что учетные данные не настроены.",
+	accountsNotEnrolled: "Инвентаризация аккаунтов отключена для этого профиля (monitorAccountMetadata).",
+	accountsSharedUnavailable: "Общий пул недоступен. Показаны только сохранённые аккаунты этого профиля.",
+	accountsStatus_unknown: "неизвестно",
+	accountsStatus_dead: "нужно войти снова",
+	kanbanNotEnrolled: "У этого профиля нет разрешённых досок (monitorKanbanBoards).",
+	kanbanSourceUnavailable: (reason) => `Доска недоступна (${reason}).`,
+	monitorBackendOff: "Монитор отключён на сервере для этого профиля (monitorEnabled).",
+	usageMissingCost: "Для части записей нет оценки стоимости.",
+	usageStoreUnavailable: "Не удалось прочитать статистику сессий этого профиля.",
 	accountsSharedPool: (n) => `общий · ${ruN(n, "профиль", "профиля", "профилей")}`,
 	accountsSharedTip: (list) => `Используют: ${list}`,
 	accountsOwnPool: (owner) => `свой пул · ${owner}`,
@@ -9898,6 +9991,15 @@ const I18N_JA = {
 	accountsPoolsSub: (n) => `${n} 個のプール`,
 	accountsNoPools: "プールに認証情報がまだありません。下でサインインするか `hermes auth add <provider>` を実行してください。",
 	accountsPoolsUnavailable: "ここでは認証情報プールのメタデータを利用できません。リストが空でも、認証情報が未設定とは限りません。",
+	accountsNotEnrolled: "このサーバープロファイルではアカウント一覧が無効です（monitorAccountMetadata）。",
+	accountsSharedUnavailable: "共有アカウントの情報を読み込めません。このプロファイルに保存されたアカウントのみ表示しています。",
+	accountsStatus_unknown: "不明",
+	accountsStatus_dead: "再ログインが必要",
+	kanbanNotEnrolled: "このサーバープロファイルで許可されたボードはありません（monitorKanbanBoards）。",
+	kanbanSourceUnavailable: (reason) => `ボードを利用できません（${reason}）。`,
+	monitorBackendOff: "このサーバープロファイルではエージェントモニターが無効です（monitorEnabled）。",
+	usageMissingCost: "一部の記録には費用の見積もりがありません。",
+	usageStoreUnavailable: "このサーバープロファイルのセッション使用量を読み込めませんでした。",
 	accountsSharedPool: (n) => `共有 · ${n} プロファイル`,
 	accountsSharedTip: (list) => `使用中: ${list}`,
 	accountsOwnPool: (owner) => `専用プール · ${owner}`,
@@ -10338,6 +10440,15 @@ const I18N_ZH = {
 	accountsPoolsSub: (n) => `${n} 个池`,
 	accountsNoPools: "池中还没有凭据。在下方登录，或运行 `hermes auth add <provider>`。",
 	accountsPoolsUnavailable: "此处无法获取凭据池元数据；列表为空不代表未配置凭据。",
+	accountsNotEnrolled: "此服务器配置未启用账号清单（monitorAccountMetadata）。",
+	accountsSharedUnavailable: "无法读取共享账号存储，仅显示此配置已保存的账号。",
+	accountsStatus_unknown: "未知",
+	accountsStatus_dead: "需要重新登录",
+	kanbanNotEnrolled: "此服务器配置没有已启用的看板（monitorKanbanBoards）。",
+	kanbanSourceUnavailable: (reason) => `看板不可用（${reason}）。`,
+	monitorBackendOff: "此服务器配置未启用智能体监控（monitorEnabled）。",
+	usageMissingCost: "部分记录缺少费用估算。",
+	usageStoreUnavailable: "无法读取此服务器配置的会话用量。",
 	accountsSharedPool: (n) => `共享 · ${n} 个配置`,
 	accountsSharedTip: (list) => `使用者：${list}`,
 	accountsOwnPool: (owner) => `独立池 · ${owner}`,
@@ -10778,6 +10889,15 @@ const I18N_ZH_HANT = {
 	accountsPoolsSub: (n) => `${n} 個池`,
 	accountsNoPools: "池中還沒有憑證。在下方登入，或執行 `hermes auth add <provider>`。",
 	accountsPoolsUnavailable: "此處無法取得憑證池中繼資料；清單為空不代表未設定憑證。",
+	accountsNotEnrolled: "此伺服器設定檔未啟用帳號清單（monitorAccountMetadata）。",
+	accountsSharedUnavailable: "無法讀取共用帳號儲存區，只顯示此設定檔已儲存的帳號。",
+	accountsStatus_unknown: "未知",
+	accountsStatus_dead: "需要重新登入",
+	kanbanNotEnrolled: "此伺服器設定檔沒有已啟用的看板（monitorKanbanBoards）。",
+	kanbanSourceUnavailable: (reason) => `無法使用看板（${reason}）。`,
+	monitorBackendOff: "此伺服器設定檔未啟用代理監控（monitorEnabled）。",
+	usageMissingCost: "部分記錄缺少費用估算。",
+	usageStoreUnavailable: "無法讀取此伺服器設定檔的工作階段用量。",
 	accountsSharedPool: (n) => `共享 · ${n} 個設定檔`,
 	accountsSharedTip: (list) => `使用者：${list}`,
 	accountsOwnPool: (owner) => `獨立池 · ${owner}`,
@@ -11218,6 +11338,15 @@ const I18N_AR = {
 	accountsPoolsSub: (n) => arN(n, "مجمّع واحد", "مجمّعان", "مجمّعات", "مجمّعًا"),
 	accountsNoPools: "لا توجد بيانات اعتماد في المجمّعات بعد. سجّل الدخول أدناه أو شغّل `hermes auth add <provider>`.",
 	accountsPoolsUnavailable: "بيانات مجمّعات بيانات الاعتماد الوصفية غير متاحة هنا؛ القائمة الفارغة لا تعني أن بيانات الاعتماد غير مُعدّة.",
+	accountsNotEnrolled: "قائمة الحسابات معطّلة لملف الخادم هذا (monitorAccountMetadata).",
+	accountsSharedUnavailable: "تعذّرت قراءة مخزن الحسابات المشترك. تُعرض فقط الحسابات المحفوظة في هذا الملف.",
+	accountsStatus_unknown: "غير معروف",
+	accountsStatus_dead: "يلزم تسجيل الدخول مجددًا",
+	kanbanNotEnrolled: "لا توجد لوحات مفعّلة لملف الخادم هذا (monitorKanbanBoards).",
+	kanbanSourceUnavailable: (reason) => `اللوحة غير متاحة (${reason}).`,
+	monitorBackendOff: "مراقب الوكلاء معطّل لملف الخادم هذا (monitorEnabled).",
+	usageMissingCost: "بعض السجلات لا تتضمن تقديرًا للتكلفة.",
+	usageStoreUnavailable: "تعذّرت قراءة استخدام الجلسات لملف الخادم هذا.",
 	accountsSharedPool: (n) => `مشترك · ${arN(n, "ملف واحد", "ملفان", "ملفات", "ملفًا")}`,
 	accountsSharedTip: (list) => `يستخدمه: ${list}`,
 	accountsOwnPool: (owner) => `مجمّع خاص · ${owner}`,

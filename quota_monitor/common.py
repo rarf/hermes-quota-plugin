@@ -51,15 +51,37 @@ def profile_homes(root: Optional[Path] = None) -> List[Tuple[str, Path]]:
 
 
 def kanban_dbs(root: Optional[Path] = None) -> List[Tuple[str, Path]]:
-    root = Path(root) if root is not None else hermes_root()
-    dbs = [("default", root / "kanban.db")]
-    boards = root / "kanban" / "boards"
-    try:
-        if boards.is_dir():
-            dbs += [(b.name, b / "kanban.db") for b in sorted(boards.iterdir()) if (b / "kanban.db").exists()]
-    except OSError:
-        pass
-    return dbs
+    from . import trial
+
+    slugs = trial.kanban_allowlist()
+    if not slugs:
+        return []
+    root = trial.scoped_root(root)
+    return [(slug, root / "kanban.db" if slug == "default"
+             else root / "kanban" / "boards" / slug / "kanban.db") for slug in slugs]
+
+
+def kanban_source_error(db: Path, root: Path) -> Optional[str]:
+    """Reject aliases, archived boards and stale board directories without scanning siblings."""
+    relatives = [p for p in (db, *db.parents) if p != root and root in p.parents]
+    sidecars = [db.with_name(db.name + suffix) for suffix in ("-wal", "-shm", "-journal")]
+    if any(p.is_symlink() for p in (*relatives, *sidecars)):
+        return "board-path-refused"
+    if db.parent != root:
+        marker = db.parent / "board.json"
+        if marker.is_symlink():
+            return "board-path-refused"
+        if not marker.is_file():
+            return "board-not-found"
+        try:
+            meta = json.loads(marker.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return "board-metadata-unavailable"
+        if not isinstance(meta, dict):
+            return "board-metadata-unavailable"
+        if meta.get("archived") is True:
+            return "board-archived"
+    return None if db.is_file() else "board-not-found"
 
 
 # ---------- sqlite ----------

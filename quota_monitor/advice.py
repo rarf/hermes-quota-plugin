@@ -215,9 +215,12 @@ def spend_summary(month_usage: Dict[str, Any], clis_daily: List[Dict[str, Any]],
     """
     today = today or date.today()
 
-    def spend(day: Optional[str]) -> float:
-        hermes = sum(v.get("cost") or 0 for d in month_usage.get("daily") or [] if day in (None, d["day"])
-                     for v in d["by"].values())
+    def spend(day: Optional[str]) -> Optional[float]:
+        values = [v.get("cost") for d in month_usage.get("daily") or [] if day in (None, d["day"])
+                  for v in d["by"].values()]
+        if month_usage.get("available") is False or any(v is None for v in values):
+            return None
+        hermes = sum(values)
         cli = sum(sum(d["cost"].values()) for d in clis_daily or [] if day in (None, d["day"]))
         return hermes + cli
 
@@ -227,14 +230,14 @@ def spend_summary(month_usage: Dict[str, Any], clis_daily: List[Dict[str, Any]],
     day_b = float(budget.get("daily") or 0)
     month_b = float(budget.get("monthly") or 0)
 
-    def pct(spent: float, b: float) -> Optional[int]:
-        return round(spent / b * 100) if b else None
+    def pct(spent: Optional[float], b: float) -> Optional[int]:
+        return round(spent / b * 100) if b and spent is not None else None
 
     return {"currency": "USD", "basis": "estimated-api-price-equivalent", "billing": False,
             "estimate_warning": "Amounts are estimated from cumulative session records at API prices; "
                                 "they are not billed charges.",
-            "today": round(t, 2), "yesterday": round(y, 2) if y is not None else None,
-            "month_to_date": round(mtd, 2), "month_end_projection": None, "projection_available": False,
+            "today": round(t, 2) if t is not None else None, "yesterday": round(y, 2) if y is not None else None,
+            "month_to_date": round(mtd, 2) if mtd is not None else None, "month_end_projection": None, "projection_available": False,
             "projection_reason": "cumulative estimates are not billed charges",
             "daily_budget": day_b or None, "daily_used_pct": pct(t, day_b),
             "monthly_budget": month_b or None, "monthly_used_pct": pct(mtd, month_b)}

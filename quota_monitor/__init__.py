@@ -10,8 +10,8 @@ Entry points (each returns one JSON-able dict carrying ``monitor_version`` and `
   sign-in gaps); ``set_priority(...)`` / ``set_strategy(...)`` refuse in the trial.
 
 Every reader and store entry point checks enrollment first; while the monitor is OFF no
-file, sqlite database or process table is read or written. Account/budget writes, agent
-tools and shared-Kanban reads are unavailable. Costs are API-price estimates, never
+file, sqlite database or process table is read or written. Account/budget writes and agent
+tools remain unavailable. Kanban and account metadata require extra opt-in. Costs are API-price estimates, never
 billed amounts, and there is no month-end projection (``projection_available: false``).
 Network is never touched here (quota numbers come from the plugin's ``quota_cache.json``).
 See docs/monitor.md for the full contract.
@@ -67,10 +67,10 @@ def record_quota_history() -> int:
     return quotas.record_from_cache()
 
 
-def _health(homes: List[Any], items: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _health(homes: List[Any], items: List[Dict[str, Any]], *, record: bool = True) -> Dict[str, Any]:
     from . import health, live
     h = health.health(homes, items)
-    h["speed"] = live.model_speed_cached(homes)
+    h["speed"] = live.model_speed_cached(homes, record=record)
     return h
 
 
@@ -86,7 +86,8 @@ def snapshot(record_sample: bool = True) -> Dict[str, Any]:
     homes = profile_homes()
     root = hermes_root()
     now = time.time()
-    _run(errors, timings, "history_record", quotas.record_from_cache)
+    if record_sample:
+        _run(errors, timings, "history_record", quotas.record_from_cache)
     items = _run(errors, timings, "quota_items", quotas.items_from_cache, []) or []
 
     def _live() -> Dict[str, Any]:
@@ -106,7 +107,7 @@ def snapshot(record_sample: bool = True) -> Dict[str, Any]:
 
     out: Dict[str, Any] = {
         "live": _run(errors, timings, "live", _live),
-        "health": _run(errors, timings, "health", lambda: _health(homes, items)),
+        "health": _run(errors, timings, "health", lambda: _health(homes, items, record=record_sample)),
         "kanban": _run(errors, timings, "kanban", lambda: usage.kanban_glance(root, now)),
         "usage": _run(errors, timings, "usage", lambda: usage.usage_today_month(homes)),
         "top_sessions": _run(errors, timings, "top_sessions", _top),
@@ -117,7 +118,7 @@ def snapshot(record_sample: bool = True) -> Dict[str, Any]:
     return _stamp(out)
 
 
-def history_payload(days: int = 1) -> Dict[str, Any]:
+def history_payload(days: int = 1, *, record: bool = True) -> Dict[str, Any]:
     from . import quotas
     try:
         trial.require_enrollment()
@@ -127,7 +128,8 @@ def history_payload(days: int = 1) -> Dict[str, Any]:
     errors: Dict[str, str] = {}
     timings: Dict[str, int] = {}
     now = time.time()
-    _run(errors, timings, "history_record", quotas.record_from_cache)
+    if record:
+        _run(errors, timings, "history_record", quotas.record_from_cache)
     out = {"days": days,
            "history": _run(errors, timings, "history", lambda: quotas.history(now - days * 86400, now + 60), []),
            "burn": _run(errors, timings, "burn", lambda: quotas.burn(now), []),
@@ -135,25 +137,26 @@ def history_payload(days: int = 1) -> Dict[str, Any]:
     return _stamp(out)
 
 
-def _routing_inputs() -> Dict[str, Any]:
+def _routing_inputs(*, record: bool = True) -> Dict[str, Any]:
     from . import quotas
     homes = profile_homes()
-    try:
-        quotas.record_from_cache()
-    except Exception:
-        pass
+    if record:
+        try:
+            quotas.record_from_cache()
+        except Exception:
+            pass
     items = quotas.items_from_cache()
-    return {"items": items, "burn": quotas.burn(), "health": _health(homes, items)}
+    return {"items": items, "burn": quotas.burn(), "health": _health(homes, items, record=record)}
 
 
 def recommend_payload(prefer_provider: Optional[str] = None, exclude_providers: Optional[List[str]] = None,
-                      min_quota_left_pct: int = 10, top: int = 3) -> Dict[str, Any]:
+                      min_quota_left_pct: int = 10, top: int = 3, *, record: bool = True) -> Dict[str, Any]:
     from . import advice
     try:
         trial.require_enrollment()
     except trial.TrialError as e:
         return _disabled(e)
-    inputs = _routing_inputs()
+    inputs = _routing_inputs(record=record)
     out = advice.recommend_model(inputs["items"], inputs["burn"], inputs["health"], prefer_provider,
                                  exclude_providers, min_quota_left_pct, top)
     return _stamp(out)

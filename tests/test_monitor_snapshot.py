@@ -24,6 +24,7 @@ usage = load("quota_monitor.usage")
 store = load("quota_monitor.store")
 tools = load("quota_monitor.tools")
 commands = load("commands")
+wire = load("quota_monitor.wire")
 
 CONFIG = {
     "default": {"model": {"provider": "anthropic", "default": "model-a"},
@@ -95,10 +96,10 @@ class SnapshotTest(_Base):
                     "providers", "by_profile", "tokens", "activity", "sampling_since", "sample_every", "attention"):
             self.assertIn(key, live)
         self.assertEqual(live["counts"]["your_turn"], 1)
-        self.assertEqual(set(snap["usage"]), {"today", "month"})
+        self.assertEqual(set(snap["usage"]), {"today", "month", "week"})
         for rng in snap["usage"].values():
             self.assertEqual(set(rng), {"basis", "billing", "estimate_warning", "days", "totals", "providers",
-                                        "daily", "by_provider", "by_model", "by_profile"})
+                                        "daily", "by_provider", "by_model", "by_profile", "available", "reason"})
             self.assertEqual(rng["basis"], "estimated")
             self.assertFalse(rng["billing"])
         by_profile = {p["profile"]: p for p in snap["usage"]["month"]["by_profile"]}
@@ -187,6 +188,66 @@ class CliTest(_Base):
                 payload = json.loads(out)
                 self.assertEqual(payload["monitor_version"], 1)
                 self.assertIn("generated_at", payload)
+
+    def test_snapshot_cli_fits_gateway_budget_and_keeps_each_view(self):
+        title = "Проверяем крупный снимок 🧰 " * 7
+        providers = [{"provider": f"provider-{i}", "credentials": [
+            {"label": "#1", "status": "exhausted", "locked": True, "exhausted_until": 100}]}
+            for i in range(90)]
+        sessions = [{"id": f"session-{i}", "title": title, "status": "running", "context_estimated": False,
+                     "open": {"kind": "hermes-session", "command": f"hermes --resume session-{i}", "title": title}}
+                    for i in range(120)]
+        cards = [{"id": f"t_{i}", "status": "blocked", "title": title, "block_kind": "needs_input",
+                  "open": {"kind": "kanban-card", "command": f"hermes kanban show t_{i}", "title": title}}
+                 for i in range(120)]
+        day = {"day": "2026-01-02", "by": {"provider-1": {"cost": None}}}
+        big = {"monitor_version": 1, "generated_at": 10,
+               "live": {"counts": {"open": len(sessions)}, "running": sessions,
+                        "tokens": [{"t": 20, "by": {"provider-1": {"tokens": 42}}}]},
+               "health": {"accounts": providers, "models": [{"model": "test", "status": "failing", "calls_24h": 3}]},
+               "kanban": {"boards": [{"board": "default", "counts": {"blocked": len(cards)}, "cards": cards, "truncated": 2}]},
+               "usage": {"today": {"totals": {"tokens": 42, "cost": None}}, "week": {"daily": [day]}},
+               "top_sessions": sessions[:10], "clis": {"available": False}}
+        self.assertGreater(len(json.dumps(big).encode()), 48_000)
+        with mock.patch.object(qm, "snapshot", return_value=big) as snapshot_mock:
+            rc, text = self._cli("monitor", "snapshot", "--no-record", "--json")
+        snapshot_mock.assert_called_once_with(record_sample=False)
+        self.assertEqual(rc, 0)
+        self.assertLessEqual(len(text.encode("utf-8")), wire.SNAPSHOT_MAX_BYTES)
+        data = json.loads(text)
+        self.assertEqual(data["monitor_version"], 1)
+        self.assertEqual(data["live"]["counts"], {"open": len(sessions)})
+        self.assertEqual(data["live"]["tokens"][0]["by"], {"provider-1": 42})
+        self.assertIs(data["live"]["running"][0]["context_estimated"], False)
+        self.assertEqual(data["health"]["accounts"][0]["credentials"][0]["status"], "exhausted")
+        self.assertEqual(data["health"]["model_counts"], {"failing": 1})
+        board = data["kanban"]["boards"][0]
+        self.assertEqual(board["counts"], {"blocked": len(cards)})
+        self.assertEqual(board["truncated"], len(cards) - len(board["cards"]) + 2)
+        self.assertGreater(data["truncated"]["kanban"], 0)
+        self.assertEqual(board["cards"][0]["open"]["command"], "hermes kanban show t_0")
+        self.assertNotIn("title", board["cards"][0]["open"])
+        self.assertEqual(data["usage"]["week"]["daily"], [day])
+        self.assertIsNone(data["usage"]["today"]["totals"]["cost"])
+        self.assertEqual(data["top_sessions"][0]["id"], "session-0")
+        self.assertEqual(len(big["live"]["running"]), len(sessions))
+
+    def test_no_record_applies_to_snapshot_history_and_recommend(self):
+        self.seed()
+        for command in ("snapshot", "history", "recommend"):
+            with self.subTest(command=command):
+                rc, text = self._cli("monitor", command, "--no-record", "--json")
+                self.assertEqual(rc, 0)
+                self.assertNotIn("error", json.loads(text))
+                self.assertFalse((self.home.root / "quota_monitor.db").exists())
+
+    def test_snapshot_cli_returns_bounded_error_for_single_oversized_value(self):
+        with mock.patch.object(qm, "snapshot", return_value={"monitor_version": 1,
+                               "usage": {"today": {"reason": "x" * 50_000}}}):
+            rc, text = self._cli("monitor", "snapshot", "--json")
+        self.assertEqual(rc, 1)
+        self.assertLessEqual(len(text.encode("utf-8")), wire.SNAPSHOT_MAX_BYTES)
+        self.assertEqual(json.loads(text)["error_code"], "monitor-output-too-large")
 
     def test_set_budget_is_refused(self):
         rc, out = self._cli("monitor", "set-budget", "--daily", "20", "--monthly", "400", "--json")

@@ -1,4 +1,4 @@
-"""Backend policy for the local, read-only Agent Monitor trial.
+"""Backend policy for the local, read-only Agent Monitor.
 
 None of these boundaries are display preferences: they are enforced in the collection code so that a
 widget toggle, a direct CLI call or a direct Python import all meet the same limits.
@@ -7,30 +7,30 @@ widget toggle, a direct CLI call or a direct Python import all meet the same lim
   boolean ``true`` in the active profile's ``config.yaml`` (strings or 1/0 are not consent);
 * only the active profile is in scope, whatever homes a caller passes;
 * external agent-CLI stores (Claude Code, Copilot, ...) are never read;
-* Kanban lives at the shared Hermes root, so the trial does not read any board;
+* shared Kanban boards require an explicit slug allowlist in the active profile;
+* account pool metadata requires a second, explicit boolean opt-in;
 * agent tools do not register and reject direct calls;
 * account and budget mutations are unavailable.
 
-A supported, sanitized host API for credential-pool *metadata* does not exist in this trial, so that
-metadata is reported as unavailable instead of being read from ``auth.json`` or reported as "no
-credentials".
 """
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .common import hermes_home, read_config
 
 ENROLLMENT_SETTING = "plugins.entries.quota.settings.monitorEnabled"
-METADATA_REASON = "no-supported-sanitized-host-api"
+METADATA_REASON = "account-metadata-disabled"
 EXTERNAL_CLI_REASON = "external-cli-collection-disabled"
 KANBAN_REASON = "shared-kanban-disabled"
 
 EXTERNAL_CLI_COLLECTION = False
-ACCOUNT_METADATA = False
-SHARED_KANBAN = False
+ACCOUNT_METADATA_SETTING = "plugins.entries.quota.settings.monitorAccountMetadata"
+KANBAN_BOARDS_SETTING = "plugins.entries.quota.settings.monitorKanbanBoards"
+_BOARD_SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 AGENT_TOOLS = False
 ACCOUNT_MUTATIONS = False
 BUDGET_WRITES = False
@@ -57,6 +57,21 @@ def monitor_enrolled(home: Optional[Path] = None) -> bool:
     """Strictly ``true`` in the active profile's config; anything else (including "true"/1) is OFF."""
     cfg = read_config(Path(home) if home is not None else hermes_home())
     return _value(cfg, ENROLLMENT_SETTING) is True
+
+
+def account_metadata_enabled() -> bool:
+    cfg = read_config(hermes_home())
+    return _value(cfg, ENROLLMENT_SETTING) is True and _value(cfg, ACCOUNT_METADATA_SETTING) is True
+
+
+def kanban_allowlist() -> Tuple[str, ...]:
+    cfg = read_config(hermes_home())
+    raw = _value(cfg, KANBAN_BOARDS_SETTING)
+    if _value(cfg, ENROLLMENT_SETTING) is not True or not isinstance(raw, list):
+        return ()
+    if any(not isinstance(slug, str) or not _BOARD_SLUG.fullmatch(slug) for slug in raw):
+        return ()
+    return tuple(dict.fromkeys(raw))
 
 
 def enrollment_status(home: Optional[Path] = None) -> Dict[str, Any]:

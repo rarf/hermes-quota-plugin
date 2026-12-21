@@ -131,7 +131,7 @@ class AccountsListingTests(unittest.TestCase):
     def test_metadata_is_unavailable_and_no_credentials_are_claimed(self):
         p = self.payload()
         self.assertEqual(p["pools"], [])
-        self.assertEqual(p["metadata"], {"available": False, "reason": "no-supported-sanitized-host-api"})
+        self.assertEqual(p["metadata"], {"available": False, "reason": "account-metadata-disabled"})
         for key in ("set_priority", "set_strategy", "reorder_fallbacks", "assign_account_to_profile"):
             self.assertFalse(p["capabilities"][key])
         self.assertEqual([x["profile"] for x in p["profiles"]], ["default"])

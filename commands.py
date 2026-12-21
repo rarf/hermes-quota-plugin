@@ -519,9 +519,12 @@ def _setup_monitor_argparse(subs) -> None:
     mon = subs.add_parser("monitor", help="Agent Monitor views as JSON (live, health, usage, kanban, history)")
     msubs = mon.add_subparsers(dest="monitor_command")
     snap = msubs.add_parser("snapshot", help="Everything the widget shows in one poll")
+    snap.add_argument("--no-record", action="store_true", help="Read without recording quota history or samples")
     hist = msubs.add_parser("history", help="Quota history + burn rate")
+    hist.add_argument("--no-record", action="store_true", help="Read existing history without recording a sample")
     hist.add_argument("--days", type=int, default=1, help="Days of history (1-31, default 1)")
     rec = msubs.add_parser("recommend", help="Rank the models work can be routed to now")
+    rec.add_argument("--no-record", action="store_true", help="Read without recording quota history or samples")
     rec.add_argument("--prefer-provider", dest="prefer_provider", default=None)
     rec.add_argument("--exclude", dest="exclude", action="append", default=[],
                      help="Provider to leave out (repeatable or comma separated)")
@@ -550,17 +553,22 @@ def _setup_monitor_argparse(subs) -> None:
 
 def _handle_monitor(args) -> int:
     from . import quota_monitor as qm
+    from .quota_monitor.wire import snapshot_json
 
     cmd = getattr(args, "monitor_command", None) or "snapshot"
+    record = not getattr(args, "no_record", False)
     try:
         if cmd == "snapshot":
-            payload = qm.snapshot()
+            payload = qm.snapshot(record_sample=record)
+            output = snapshot_json(payload)
+            print(output)
+            return 1 if "error" in json.loads(output) else 0
         elif cmd == "history":
-            payload = qm.history_payload(getattr(args, "days", 1) or 1)
+            payload = qm.history_payload(getattr(args, "days", 1) or 1, record=record)
         elif cmd == "recommend":
             exclude = [p.strip() for raw in (getattr(args, "exclude", None) or []) for p in raw.split(",") if p.strip()]
             payload = qm.recommend_payload(getattr(args, "prefer_provider", None) or None, exclude,
-                                           getattr(args, "min_left", 10), getattr(args, "top", 3))
+                                           getattr(args, "min_left", 10), getattr(args, "top", 3), record=record)
         elif cmd == "budget":
             payload = qm.budget_payload()
         elif cmd == "set-budget":
