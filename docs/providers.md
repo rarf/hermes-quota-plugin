@@ -5,7 +5,7 @@
 | `anthropic` | Anthropic OAuth usage API | One bounded read maps session/weekly windows, model-scoped weekly limits such as **Fable week**, and extra usage. Additional Claude logins can be shown side by side — see [Claude accounts](claude-accounts.md) |
 | `openai-codex` | local OAuth | Also parses `additional_rate_limits` to surface **per-model Spark limits** (`5.3 Codex Spark · 5h`, `· Weekly`) that stay hidden elsewhere |
 | `copilot` | local OAuth | Plan badge + windows |
-| `nous` | Nous Portal | Works on free accounts |
+| `nous` | Nous Portal `/api/oauth/account` | Nous Plus daily, weekly and monthly allowances; reported USD credit balance. See below. |
 | `gemini` | local CLI / OAuth | Detects the tier via `loadCodeAssist` |
 | `antigravity` | Reads `gemini:antigravity` from Windows Credential Manager; the `gemini` / `antigravity` item from macOS Keychain; or `~/.gemini/antigravity-cli/antigravity-oauth-token` on Linux | **Opt-in, disabled by default.** Google AI Pro pools — Gemini and Claude/GPT each with a 5-hour and a weekly window; plan from `loadCodeAssist` (`paidTier` wins over `currentTier`). When enabled, refreshes with Antigravity's installed-app OAuth client identity and impersonates its `User-Agent: antigravity/2.8.0 windows/amd64`. Credential stores are read-only. |
 | `kimi` | Hermes `kimi-coding` auth (dotenv/pool) or `~/kimi_session.json` | Session (5h), Monthly, and rate windows from `api.kimi.com/coding/v1/usages` |
@@ -21,6 +21,22 @@
 
 Each fetcher is **fail-open**: a broken provider shows `unavailable (<reason>)`
 and never blocks the rest.
+
+### Nous Portal
+
+Uses Hermes' native Nous login to read a fresh `GET /api/oauth/account`.
+Nous Plus reports its own **Today**, **This week**, and **This month** allowances
+in `usage_window.gauges`. The plugin converts each gauge's basis points to a used
+percentage and shows the reset time when Portal supplies it. The optional
+large-model allowance has its own bar. A paused allowance or disabled auto
+top-up appears in the provider details.
+
+The Desktop card shows Portal's `total_usable_credits` as an absolute USD
+balance, separate from the allowance bars. A reported zero is shown as zero;
+a missing balance is omitted. For older credit-only plans, quota data has a
+`Money` percentage only when Portal confirms the wallet consists solely of
+the monthly grant. Top-up remainders, rollover, prices and spend caps never
+supply an opening balance. Free-tier rate ceilings are not measured usage.
 
 ### Ollama
 

@@ -647,13 +647,19 @@ function asWindowList(value) {
 	);
 }
 
+// Do not rank or draw legacy money/free rows as Nous allowances.
+function quotaWindows(pid, provider) {
+	const windows = asWindowList(provider?.windows);
+	return pid === "nous" ? windows.filter((w) => w.label !== "Money" && w.label !== "Free quota") : windows;
+}
+
 function asProvider(value) {
 	return value && typeof value === "object" && !Array.isArray(value) ? value : null;
 }
 
-function worstWindow(provider) {
+function worstWindow(provider, pid) {
 	let worst = null;
-	for (const w of asWindowList(provider && provider.windows)) {
+	for (const w of quotaWindows(pid, provider)) {
 		const r = remainingPct(w);
 		if (r == null) continue;
 		if (worst == null || r < worst) worst = r;
@@ -762,10 +768,10 @@ function balanceText(balance, locale) {
 	return `${money} ${balance.currency}`;
 }
 
-function providerTone(provider) {
+function providerTone(provider, pid) {
 	if (!provider) return "muted";
 	if (provider.unavailable_reason) return "muted";
-	const r = worstWindow(provider);
+	const r = worstWindow(provider, pid);
 	if (r != null) return toneForRemaining(r);
 	const { available } = accountFacts(provider);
 	return available === true ? "good" : available === false ? "bad" : "muted";
@@ -1415,14 +1421,16 @@ function QuotaChipWithBar() {
 	let worst = null;
 	let worstLabel = "";
 	let worstProvider = null;
+	let worstPid = null;
 	for (const [pid, p] of providers) {
 		if (!isProviderEnabled(pid)) continue;
-		const r = p?.unavailable_reason ? null : p?.display_accounts ? p.display_remaining : worstWindow(p);
+		const r = p?.unavailable_reason ? null : p?.display_accounts ? p.display_remaining : worstWindow(p, pid);
 		if (r == null) continue;
 		if (worst == null || r < worst) {
 			worst = r;
 			worstLabel = providerDisplayName(pid, p);
 			worstProvider = p;
+			worstPid = pid;
 		}
 	}
 	if (worst == null) {
@@ -1439,7 +1447,8 @@ function QuotaChipWithBar() {
 	const alert = mergeChipAlerts(providers.filter(([pid]) => isProviderEnabled(pid)).map(([pid, p]) => alerts(pid, p)));
 	const tone = toneForRemaining(worst);
 	const tip = makeWorstTip(worstLabel, worst, data && data.providers, stale, special);
-	const valueText = worstLabel + " " + (worstProvider?.display_accounts ? codexValue(worst) : fmtPct(worst));
+	const wallet = worstPid === "nous" ? accountFacts(worstProvider).balances.find((b) => b.currency === "USD") : null;
+	const valueText = worstLabel + " " + (wallet ? `${balanceText(wallet)} · ` : "") + (worstProvider?.display_accounts ? codexValue(worst) : fmtPct(worst));
 	const button = jsxs("button", {
 		type: "button",
 		"aria-label": valueText + chipAlertAria(alert) + " · " + tr("chipQuotaOpen"),
@@ -1559,11 +1568,12 @@ function codexAccountsTip(provider, special) {
 
 function ProviderChip({ pid, provider, alert = null, special = null }) {
 	const cachedRemaining = provider?.display_stale ? provider.display_cached_remaining : provider?.display_remaining;
-	const r = provider && provider.unavailable_reason ? null : provider?.display_accounts ? cachedRemaining : worstWindow(provider);
+	const r = provider && provider.unavailable_reason ? null : provider?.display_accounts ? cachedRemaining : worstWindow(provider, pid);
 	const staleValue = Boolean(provider?.display_accounts && provider.display_stale && r != null);
 	const facts = accountFacts(provider);
-	const value = provider?.display_accounts ? codexValue(r) : provider && provider.unavailable_reason ? tr("valueUnavailable") : r != null ? fmtPct(r) : facts.balances.length ? facts.balances.map((b) => balanceText(b)).join(" · ") : facts.available === true ? tr("valueAvailable") : facts.available === false ? tr("valueUnavailable") : "—";
-	const tone = provider?.display_accounts ? (provider.display_stale ? "muted" : toneForRemaining(r)) : providerTone(provider);
+	const wallet = pid === "nous" ? facts.balances.find((b) => b.currency === "USD") : null;
+	const value = wallet ? balanceText(wallet) : provider?.display_accounts ? codexValue(r) : provider && provider.unavailable_reason ? tr("valueUnavailable") : r != null ? fmtPct(r) : facts.balances.length ? facts.balances.map((b) => balanceText(b)).join(" · ") : facts.available === true ? tr("valueAvailable") : facts.available === false ? tr("valueUnavailable") : "—";
+	const tone = provider?.display_accounts ? (provider.display_stale ? "muted" : toneForRemaining(r)) : providerTone(provider, pid);
 	const dot = toneColor(tone);
 	const label = providerDisplayName(pid, provider);
 	const tip = makeProviderTip(pid, provider, special);
@@ -1726,7 +1736,7 @@ function providerGroupTip(entries) {
 // Shared: turn a provider's windows into tooltip lines like
 // "  Session · 21% left · resets 5d 19h" / "  5.3 Codex Spark · 5h · 8% left · resets 3h 52m"
 function providerWindowLines(pid, provider) {
-	const windows = asWindowList(provider && provider.windows);
+	const windows = quotaWindows(pid, provider);
 	const out = [];
 	for (const w of windows) {
 		const r = remainingPct(w);
@@ -2073,9 +2083,13 @@ function QuotaBar({ value, tone }) {
 
 // Layout A: a quota window is one compact row: label, exact value and a thin
 // remaining bar. Unknown stays an empty track with "—", never 0%.
-function WindowBar({ r, tone }) {
+function WindowBar({ r, tone, label }) {
+	const named = label && r != null;
 	return jsx("span", {
-		"aria-hidden": true,
+		role: named ? "progressbar" : undefined,
+		"aria-label": named ? label : undefined,
+		"aria-valuenow": named ? r : undefined,
+		"aria-hidden": named ? undefined : true,
 		style: { display: "block", height: 4, borderRadius: 2, background: "var(--ui-stroke-tertiary)", overflow: "hidden", minWidth: 0 },
 		children: r == null
 			? null
@@ -2083,7 +2097,7 @@ function WindowBar({ r, tone }) {
 	});
 }
 
-function WindowTile({ w, resetFormat }) {
+function WindowTile({ w, resetFormat, namedBar }) {
 	const t = useQT();
 	const r = remainingPct(w);
 	const tone = toneForRemaining(r);
@@ -2101,7 +2115,7 @@ function WindowTile({ w, resetFormat }) {
 				style: { ...UI.num, fontSize: "0.75rem", fontWeight: 600, color: "var(--ui-text-primary)", textAlign: "end", whiteSpace: "nowrap" },
 				children: r == null ? "—" : `${fmtPct(r)} ${t("left")}`,
 			}, "value"),
-			jsx("span", { style: { gridColumn: "1 / -1" }, children: jsx(WindowBar, { r, tone }) }, "bar"),
+			jsx("span", { style: { gridColumn: "1 / -1" }, children: jsx(WindowBar, { r, tone, label: namedBar ? label : undefined }) }, "bar"),
 			// Shown in both pane-detail modes: "% left" is hard to act on
 			// without knowing when the window refills (#77).
 			reset ? jsx("span", { "data-window-reset": "", style: { ...UI.tiny, ...UI.num, gridColumn: "1 / -1", ...UI.ellipsis }, children: reset }, "reset") : null,
@@ -2160,7 +2174,8 @@ function ProviderRow({ id, provider, monitor, page = false, headerExtra, special
 		});
 	}
 
-	const windows = asWindowList(provider && provider.windows);
+	const windows = quotaWindows(id, provider);
+	const wallet = id === "nous" ? facts.balances.find((b) => b.currency === "USD") : null;
 	if (windows.length === 0 && details.length === 0 && facts.balances.length === 0 && facts.available == null) {
 		return jsxs("div", {
 			className: "flex items-center gap-2 rounded-lg border px-3 py-2 opacity-60",
@@ -2175,7 +2190,7 @@ function ProviderRow({ id, provider, monitor, page = false, headerExtra, special
 		});
 	}
 
-	const tone = providerTone(provider);
+	const tone = providerTone(provider, id);
 	const forecasts = monitor
 		? windows
 				.map((w) => ({ w, forecast: forecastFor(burnFor(monitor.burnMap, id, provider, w.label), w, monitor.nowSec) }))
@@ -2209,10 +2224,11 @@ function ProviderRow({ id, provider, monitor, page = false, headerExtra, special
 							headerExtra || null,
 						],
 					}),
-					provider.plan ? jsx(Pill, { color: "var(--ui-text-secondary)", children: provider.plan }) : null,
+					wallet ? jsx("span", { style: UI.num, children: balanceText(wallet) })
+						: provider.plan ? jsx(Pill, { color: "var(--ui-text-secondary)", children: provider.plan }) : null,
 				],
 			}),
-			...facts.balances.map((b) =>
+			...facts.balances.filter((b) => b !== wallet).map((b) =>
 				jsxs("div", {
 					key: `balance-${b.currency}`,
 					children: [
@@ -2228,7 +2244,7 @@ function ProviderRow({ id, provider, monitor, page = false, headerExtra, special
 				? jsx("div", {
 						"data-windows": true,
 						style: { display: "grid", gridTemplateColumns: page ? "repeat(auto-fill, minmax(180px, 1fr))" : "minmax(0, 1fr)", gap: "8px 16px" },
-						children: windows.map((w, i) => jsx(WindowTile, { w, resetFormat }, `${id}-w-${i}`)),
+						children: windows.map((w, i) => jsx(WindowTile, { w, resetFormat, namedBar: id === "nous" }, `${id}-w-${i}`)),
 					})
 				: null,
 			// Agent monitor extras: burn rate / "fills before reset" per window and
@@ -4738,7 +4754,7 @@ function quotaChipAlert(pid, provider, burnMap, nowSec = Date.now() / 1000) {
 	if (!provider || provider.unavailable_reason || provider.display_stale) return null;
 	let reset = null;
 	let full = null;
-	for (const w of asWindowList(provider.windows)) {
+	for (const w of quotaWindows(pid, provider)) {
 		const used = finiteNumber(w.used_percent);
 		if (used == null) continue;
 		const resetSec = isoToSeconds(w.reset_at);
@@ -5491,7 +5507,7 @@ function QuotaCard({ close }) {
 	// selection; only never-configured rows stay hidden.
 	const entries = providerEntries(data && data.providers).filter(
 		([pid, p]) => isProviderEnabled(pid) && p && !isUnconfigured(p)
-			&& (isNoData(p) || asWindowList(p.windows).length || accountFacts(p).balances.length),
+			&& (isNoData(p) || quotaWindows(pid, p).length || accountFacts(p).balances.length),
 	);
 	const toQuota = () => {
 		close();
@@ -5505,7 +5521,7 @@ function QuotaCard({ close }) {
 		onLink: toQuota,
 		children: entries.length
 			? entries.map(([pid, p], i) => {
-					const windows = asWindowList(p.windows);
+					const windows = quotaWindows(pid, p);
 					const forecasts = forecastOn
 						? windows
 								.map((w) => ({ w, f: forecastFor(burnFor(burnMap, pid, p, w.label), w, nowMs / 1000) }))
