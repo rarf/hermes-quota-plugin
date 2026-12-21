@@ -17,7 +17,7 @@
 | `cursor` | `cursor-agent` login (macOS keychain or `auth.json`) | Read-only credential use; Included and API billing-cycle percents; personal on-demand cap as a window, personal/team pools as details. If the session expires, run `cursor-agent login`; the plugin never exchanges refresh tokens or writes to Cursor's credential store. |
 | `minimax` | Subscription Key **or** OAuth (`minimax-oauth`) | Token Plan 5h + Weekly windows per model; pay-as-you-go keys show `no-subscription`. Subscription Keys from both MiniMax platforms work: the CN hosts (`minimaxi.com`) are tried after the international ones when a host rejects the key as "invalid api key". The `video` model bucket is **opt-in** (default off — low tiers don't include video, so the entry reports a meaningless 100%). Enable with `hermes config set plugins.entries.quota.settings.minimaxVideoEnabled true` or `HERMES_QUOTA_MINIMAX_VIDEO_ENABLED=1`. |
 | `ollama` | `OLLAMA_API_KEY` (`sk-…`, from ollama.com/settings) | Ollama Cloud, from `GET /api/balance` (included allowance + balance, the reset period, purchased credit) and `GET /api/usage?range=30d` (spend, requests, tokens); `POST /api/me` supplies the plan label. The **Included credits** bar is the share drawn from the plan allowance, and the reset is the provider's own `period.until`. **Account balance** is the purchased wallet, which is separate money. See below. |
-| `grok` | Hermes `xai-oauth` bearer, then browser cookies | **Opt-in**, disabled by default. Reuses the Hermes xAI OAuth access token for the billing endpoint when present, then falls back to `grok_session.json`, Firefox, and Chromium-family cookies. Windows DPAPI/AES-GCM cookie decryption is supported; the xAI API exposes no plan or account name, so the card shows neither. |
+| `grok` | Saved Hermes `xai-oauth` accounts; opt-in browser fallback when absent | Separate billing windows for each saved account. See [Grok OAuth accounts](grok-oauth-accounts.md). |
 
 Each fetcher is **fail-open**: a broken provider shows `unavailable (<reason>)`
 and never blocks the rest.
@@ -183,26 +183,24 @@ or User-Agent, so the fetcher retries before reporting the provider unavailable.
 
 With one key, the windows are labelled plainly (`5-hour`, `Weekly`, `Monthly`). With several keys, each window carries its slot as `key N` so the rows stay distinguishable; environment variables are not treated as account identities.
 
-### Grok (opt-in)
+### Grok
 
-Grok is **disabled by default**. When enabled, the provider first reuses the
-Hermes `xai-oauth` access token as a Bearer token against the Grok billing
-endpoint. The token is read-only and is never written or refreshed by this
-plugin. If Hermes xAI OAuth is unavailable, or the billing request rejects the
-Bearer credential with an authentication error, the provider keeps the
-existing cookie fallback chain:
+Saved Hermes `xai-oauth` accounts are checked by default. Each account gets its
+own weekly or monthly billing window and reset, when reported by xAI. Missing
+percentages stay unknown, and OAuth errors are shown on the account that failed.
+See [Grok OAuth accounts](grok-oauth-accounts.md) for credential sources and
+Grok-only refresh commands.
+
+Browser-cookie access is disabled by default and is used only when there are
+no saved OAuth credentials. Enable it with:
 
 ```bash
 hermes config set plugins.entries.quota.settings.grokEnabled true
 hermes quota refresh
 ```
 
-Credential sources, in order:
-
-1. Hermes `xai-oauth` Bearer token
-2. `~/grok_session.json` if you created one yourself
-3. Firefox `grok.com` cookies
-4. Chromium / Google Chrome / Brave `grok.com` cookies
+The browser fallback checks `~/grok_session.json` (if you created one), then
+Firefox, then Chromium / Google Chrome / Brave cookies for `grok.com`.
 
 Browser notes:
 

@@ -505,7 +505,9 @@ def setup_argparse(subparser):
         action="store_true",
         help="Never refresh: emit the cache as-is (desktop widget poll path)",
     )
-    subs.add_parser("refresh", help="Force a re-fetch of all providers")
+    refresh_p = subs.add_parser("refresh", help="Refresh all providers or only Grok OAuth")
+    refresh_p.add_argument("--provider", choices=["grok"], help="Refresh only saved Grok OAuth accounts")
+    refresh_p.add_argument("--max-age", type=int, help="With --provider grok, skip readings newer than this many seconds")
     prov = subs.add_parser("provider", help="Show quota for one provider")
     prov.add_argument("name", help="provider id, e.g. anthropic, grok, openai-codex")
     for provider_id in _PROVIDER_IDS:
@@ -585,6 +587,12 @@ def _handle_cli(args):
     if cmd == "monitor":
         return _handle_monitor(args)
     if cmd == "refresh":
+        if getattr(args, "provider", None) == "grok":
+            from .grok_refresh import refresh as refresh_grok
+
+            refresh_grok(max_age=getattr(args, "max_age", None))
+            print(_render_quota("grok"))
+            return
         refresh_quota_cache()
         print(_render_quota(None))
         return

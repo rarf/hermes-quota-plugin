@@ -64,7 +64,6 @@ from . import codex_special_reset
 logger = logging.getLogger(__name__)
 
 _CACHE_FILENAME = "quota_cache.json"
-_CACHE_LOCK = threading.Lock()
 # 30 minutes — footer drops stale data. Also used by CLI/quota command for staleness.
 MAX_AGE_S = 60 * 30
 # Wall-clock budget for one sweep. The widget polls the cache on a fixed cadence,
@@ -125,6 +124,26 @@ def read_quota_cache() -> dict[str, Any]:
     return {"fetched_at": None, "providers": {}}
 
 
+def _write_quota_cache(path: str, cache: dict[str, Any]) -> None:
+    """Atomically replace the cache; caller owns the interprocess writer lock."""
+    fd, tmp = tempfile.mkstemp(
+        prefix="." + os.path.basename(path) + ".", suffix=".tmp",
+        dir=os.path.dirname(os.path.abspath(path)))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(cache, fh, indent=2, sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
 def quota_cache_age_seconds() -> Optional[float]:
     """Seconds since the cache was fetched, or None if absent/invalid."""
     data = read_quota_cache()
@@ -175,6 +194,8 @@ def _result_to_record(res: QuotaResult) -> dict[str, Any]:
     }
     if res.account_label:
         record["account_label"] = res.account_label
+    if res.account_id:
+        record["account_id"] = res.account_id
     if res.accounts:
         record["accounts"] = [
             ({
@@ -365,7 +386,14 @@ def refresh_quota_cache(*, budget: Optional[float] = None) -> dict[str, Any]:
     """
     budget_s = REFRESH_BUDGET_S if budget is None else max(0.0, float(budget))
     previous_special = read_quota_cache().get("codex_special_reset")
+    from . import grok_refresh
+
     items = list(PROVIDER_FETCHERS.items())
+    started_at = datetime.now(timezone.utc).isoformat()
+    grok_meta = None
+    if "grok" in PROVIDER_FETCHERS:
+        # Capture before the fetch; a token change during the sweep invalidates it.
+        grok_meta = grok_refresh.snapshot(grok_refresh._inventory(), started_at)
     results: dict[str, Any] = {}
     lock = threading.Lock()
     deadline = time.monotonic() + budget_s
@@ -429,6 +457,7 @@ def refresh_quota_cache(*, budget: Optional[float] = None) -> dict[str, Any]:
     special_done.wait(max(0.0, deadline - time.monotonic()))
 
     with lock:
+        grok_completed = "grok" in results
         providers: dict[str, Any] = {}
         for provider_id, _fetcher in items:
             record = results.get(provider_id) or _unavailable_record(provider_id, "timeout")
@@ -477,28 +506,14 @@ def refresh_quota_cache(*, budget: Optional[float] = None) -> dict[str, Any]:
     }
 
     try:
-        with _CACHE_LOCK:
-            # A sibling process may have written a newer announcement success
-            # while this sweep ran; its entry is authoritative.
-            on_disk = read_quota_cache().get("codex_special_reset")
-            cache["codex_special_reset"] = _prefer_newer_special(on_disk, special)
-            path = _cache_path()
-            fd, tmp = tempfile.mkstemp(
-                prefix="." + os.path.basename(path) + ".", suffix=".tmp",
-                dir=os.path.dirname(os.path.abspath(path)))
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    json.dump(cache, fh, indent=2, sort_keys=True)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.replace(tmp, path)
-                tmp = None
-            finally:
-                if tmp is not None:
-                    try:
-                        os.unlink(tmp)
-                    except OSError:
-                        pass
+        if grok_meta is not None and grok_completed:
+            grok_refresh.stamp(cache, grok_meta)
+        path = _cache_path()
+        with grok_refresh.cache_lock(path):
+            on_disk = read_quota_cache()
+            grok_refresh.preserve_newer(cache, on_disk, started_at)
+            cache["codex_special_reset"] = _prefer_newer_special(on_disk.get("codex_special_reset"), special)
+            _write_quota_cache(path, cache)
     except Exception:
         logger.debug("quota_cache ▸ write failed", exc_info=True)
 
