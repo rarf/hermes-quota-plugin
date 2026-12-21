@@ -22,6 +22,39 @@
 Each fetcher is **fail-open**: a broken provider shows `unavailable (<reason>)`
 and never blocks the rest.
 
+### Burn-rate forecasts
+
+Quota and Agent Monitor use the same readings from `$HERMES_HOME/quota_history.json`.
+Refreshes retain up to 30 days or 20,000 readings; cached reads make no provider
+requests and do not write history. The file stores window readings and account
+IDs, not tokens or account display names. `→ N% (pace)` estimates the percentage **left
+at the actual reset** if the observed pace continues. Pace is the change in used
+percentage points divided by the elapsed time between the two endpoints:
+
+- Short windows (such as Today or 5h): use observations in the last three
+  hours, or since the window started if it is newer. Display pace per hour.
+- Long windows (such as weekly or monthly): use the full retained segment in
+  the current reset epoch. Display the pace per day. When the label and provider
+  metadata do not specify a duration, an epoch with a reading more than 48 hours
+  before reset still counts as long near reset.
+
+The selected endpoints must be at least 30 minutes apart. The latest reading
+must match the current cache observation and be at most 30 minutes old. History
+is separate for each provider, stable account and canonical window. A changing
+request count in the display label does not start a new window.
+Each reading's reset must be within two minutes of the current reset. A drop of
+more than two percentage points starts a new segment; smaller dips stay in the
+segment, and pace never goes below zero. Missing resets, ambiguous accounts,
+stale observations and insufficient history leave the plain gauge visible without
+a projection. Legacy Codex readings without account IDs cannot seed forecasts
+for current accounts.
+
+Green means more than 10% remains; yellow means some quota remains but no more
+than 10% (a fraction below 1% displays as `<1%`); red means the quota reaches
+zero by reset. Hover to see the measured interval, safe pace, last observation,
+and approximate time to exhaustion when applicable. This is a straight-line
+estimate, not a provider guarantee.
+
 ### Ollama
 
 Ollama Cloud quota is read from three endpoints, all documented since

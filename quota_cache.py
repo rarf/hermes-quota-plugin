@@ -111,7 +111,7 @@ def local_tz():
         return timezone.utc
 
 
-def read_quota_cache() -> dict[str, Any]:
+def _read_quota_cache() -> dict[str, Any]:
     """Return the parsed quota cache, or an empty shell if missing/unreadable."""
     try:
         with open(_cache_path(), "r", encoding="utf-8") as fh:
@@ -125,9 +125,19 @@ def read_quota_cache() -> dict[str, Any]:
     return {"fetched_at": None, "providers": {}}
 
 
+def read_quota_cache() -> dict[str, Any]:
+    cache = _read_quota_cache()
+    try:
+        from .quota_history import attach_forecasts
+        return attach_forecasts(cache)
+    except Exception:
+        logger.debug("quota_cache ▸ forecast annotation failed", exc_info=True)
+        return cache
+
+
 def quota_cache_age_seconds() -> Optional[float]:
     """Seconds since the cache was fetched, or None if absent/invalid."""
-    data = read_quota_cache()
+    data = _read_quota_cache()
     ts = data.get("fetched_at")
     if not ts:
         return None
@@ -156,6 +166,15 @@ def iter_account_records(providers):
             yield name, record
 
 
+def _window_to_record(window) -> dict[str, Any]:
+    row = {"label": window.label, "used_percent": window.used_percent, "reset_at": window.reset_at}
+    for key in ("key", "window_seconds"):
+        value = getattr(window, key, None)
+        if value is not None:
+            row[key] = value
+    return row
+
+
 def _result_to_record(res: QuotaResult) -> dict[str, Any]:
     record: dict[str, Any] = {
         "label": res.label,
@@ -169,12 +188,14 @@ def _result_to_record(res: QuotaResult) -> dict[str, Any]:
         ],
         "api_calls_available": res.api_calls_available,
         "windows": [
-            {"label": w.label, "used_percent": w.used_percent, "reset_at": w.reset_at}
+            _window_to_record(w)
             for w in res.windows
         ],
     }
     if res.account_label:
         record["account_label"] = res.account_label
+    if res.account_id:
+        record["account_id"] = res.account_id
     if res.accounts:
         record["accounts"] = [
             ({
@@ -184,7 +205,7 @@ def _result_to_record(res: QuotaResult) -> dict[str, Any]:
                 "unavailable_reason": account.unavailable_reason,
                 "details": list(account.details or []),
                 "windows": [
-                    {"label": w.label, "used_percent": w.used_percent, "reset_at": w.reset_at}
+                    _window_to_record(w)
                     for w in account.windows
                 ],
             } if isinstance(account, QuotaAccount) else _result_to_record(account))
@@ -364,7 +385,7 @@ def refresh_quota_cache(*, budget: Optional[float] = None) -> dict[str, Any]:
     Returns the cache dict that was written.
     """
     budget_s = REFRESH_BUDGET_S if budget is None else max(0.0, float(budget))
-    previous_special = read_quota_cache().get("codex_special_reset")
+    previous_special = _read_quota_cache().get("codex_special_reset")
     items = list(PROVIDER_FETCHERS.items())
     results: dict[str, Any] = {}
     lock = threading.Lock()
@@ -438,7 +459,7 @@ def refresh_quota_cache(*, budget: Optional[float] = None) -> dict[str, Any]:
         # previous record forward, marked so the display never presents it as
         # current.
         swept = {provider_id for provider_id, _fetcher in items}
-        previous_providers = read_quota_cache().get("providers") or {}
+        previous_providers = _read_quota_cache().get("providers") or {}
         orphans = [key for key in previous_providers
                    if str(key).split(":", 1)[0] not in swept]
         for key in orphans:
@@ -480,7 +501,7 @@ def refresh_quota_cache(*, budget: Optional[float] = None) -> dict[str, Any]:
         with _CACHE_LOCK:
             # A sibling process may have written a newer announcement success
             # while this sweep ran; its entry is authoritative.
-            on_disk = read_quota_cache().get("codex_special_reset")
+            on_disk = _read_quota_cache().get("codex_special_reset")
             cache["codex_special_reset"] = _prefer_newer_special(on_disk, special)
             path = _cache_path()
             fd, tmp = tempfile.mkstemp(
@@ -501,14 +522,18 @@ def refresh_quota_cache(*, budget: Optional[float] = None) -> dict[str, Any]:
                         pass
     except Exception:
         logger.debug("quota_cache ▸ write failed", exc_info=True)
-
-    _record_history(cache)
+    else:
+        _record_history(cache)
     return cache
 
 
 def _record_history(cache: dict[str, Any]) -> None:
-    """Append this sweep's readings to the monitor's quota history (docs/monitor.md). Fail-open: history is a
-    by-product of the refresh and must never break or slow it beyond one local sqlite write."""
+    """Record the forecast observations and, if enrolled, the monitor chart samples."""
+    try:
+        from .quota_history import record_readings
+        record_readings(cache["providers"], cache["fetched_at"])
+    except Exception:
+        logger.debug("quota_cache ▸ forecast history record failed", exc_info=True)
     try:
         from .quota_monitor import quotas as monitor_quotas
         # next to the cache file this sweep wrote, so the history follows the cache's home

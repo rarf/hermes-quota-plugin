@@ -7,7 +7,7 @@ import json
 import re
 import unittest
 
-from test_widget_monitor import NOW, iso, quota_payload, run, snapshot, usage
+from test_widget_monitor import NOW, forecast, iso, quota_payload, run, snapshot, usage
 from widget_harness import nodes, text
 
 
@@ -33,10 +33,8 @@ const __find = (tree, name) => __walk(tree, []).filter((n) => n.props && n.props
 
 
 class CountdownAndForecastTest(unittest.TestCase):
-    def alert(self, provider, burn=None, pid='anthropic'):
-        snap = {'monitor_version': 1, 'live': {'burn': burn or []}}
-        expr = (f'quotaChipAlert({json.dumps(pid)}, {json.dumps(provider)}, '
-                f'monitorBurnMap({json.dumps(snap)}, null), {int(NOW)})')
+    def alert(self, provider):
+        expr = f'quotaChipAlert({json.dumps(provider)}, true, {int(NOW)})'
         return run(expr=expr)['value']
 
     def test_countdown_formatting(self):
@@ -68,15 +66,14 @@ class CountdownAndForecastTest(unittest.TestCase):
 
     def test_time_to_full_when_forecast_fills_before_reset(self):
         provider = {'windows': [{'label': 'Session', 'used_percent': 70, 'reset_at': iso(4 * 3600)}]}
-        fills = [{'provider': 'anthropic', 'window': 'Session', 'per_hour': 15.0, 'eta_full': NOW + 2400,
-                  'fills_before_reset': True}]
-        a = self.alert(provider, [{**fills[0], 'eta_full': int(NOW) + 2400}])
+        window = provider['windows'][0]
+        window['forecast'] = forecast(0, 3600*30/2430, 'exceeds', hours_to_zero=2430/3600)
+        a = self.alert(provider)
         self.assertIsNone(a['reset'])  # 70 % used: no countdown yet
         self.assertEqual(a['full']['text'], '40m')
         self.assertTrue(a['full']['soon'])
-        safe = [{'provider': 'anthropic', 'window': 'Session', 'per_hour': 1.0, 'eta_full': NOW + 30 * 3600,
-                 'fills_before_reset': False}]
-        self.assertIsNone(self.alert(provider, safe))
+        window['forecast'] = forecast(26, 1, 'fits')
+        self.assertIsNone(self.alert(provider))
 
     def test_worst_mode_merges_fullest_reset_and_earliest_fill(self):
         out = run(expr='mergeChipAlerts([null, {reset: {used: 90, seconds: 60, text: "1m"}, full: null},'
@@ -88,7 +85,7 @@ class CountdownAndForecastTest(unittest.TestCase):
 
     def test_status_chip_shows_countdown_and_fill_and_toggle_hides_them(self):
         # quota_payload(): Current session 96 % used, resets in ~2 h; the
-        # snapshot's live burn says it fills in 40 min, before the reset.
+        # attached forecast says it fills in 40 min, before the reset.
         out = run(component='status', data=quota_payload(), monitor=snapshot())
         resets = attr(out['tree'], 'data-chip-reset')
         self.assertEqual(len(resets), 1)
@@ -291,7 +288,7 @@ class QuotaCardTest(unittest.TestCase):
           let closed = 0;
           const tree = QuotaCard({close: () => closed++});
           const windows = __find(tree, 'data-card-window').map((n) => n.props['data-card-window']);
-          const forecasts = __find(tree, 'data-card-forecast').map((n) => n.props['data-card-forecast']);
+          const forecasts = __find(tree, 'data-forecast').map((n) => n.props['data-forecast']);
           const providers = __find(tree, 'data-card-provider').map((n) => n.props['data-card-provider']);
           __find(tree, 'data-card-link')[0].props.onClick();
           return {closed, windows, forecasts, providers, tree};
@@ -300,9 +297,9 @@ class QuotaCardTest(unittest.TestCase):
         v = out['value']
         self.assertEqual(v['providers'], ['anthropic', 'anthropic:home'])
         self.assertEqual(v['windows'], ['Current session', 'Weekly', 'Current session'])
-        self.assertIn('Current session', v['forecasts'])
+        self.assertEqual(v['forecasts'], ['exceeds', 'tight'])
         s = text(v['tree'])
-        self.assertRegex(s, r'full in ~(39m|40m)')
+        self.assertIn('→ 0% (6.0%/h)', s)
         self.assertIn('↻', s)
         self.assertEqual(v['closed'], 1)
         self.assertEqual(out['storage']['paneView'], 'quota')

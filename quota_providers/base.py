@@ -33,6 +33,8 @@ class QuotaWindow:
     label: str
     used_percent: Optional[float] = None  # provider-reported *used* fraction 0..100
     reset_at: Optional[str] = None  # ISO-8601 UTC timestamp
+    key: Optional[str] = None  # stable history key when a display label can change
+    window_seconds: Optional[int] = None  # provider-reported window duration
 
     def remaining_pct(self) -> Optional[int]:
         if self.used_percent is None:
@@ -105,6 +107,7 @@ class QuotaResult:
     accounts: list[Union[QuotaAccount, QuotaResult]] = field(default_factory=list)
     # Explicit label for legacy single-account provider records (Codex).
     account_label: Optional[str] = None
+    account_id: Optional[str] = None  # opaque, stable identity for quota history
 
     def has_data(self) -> bool:
         return (

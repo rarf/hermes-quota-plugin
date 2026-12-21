@@ -19,7 +19,9 @@ import threading
 import time
 import types
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -131,6 +133,32 @@ class _SweepTest(unittest.TestCase):
         on_disk = self._cache()
         self.assertEqual(on_disk["providers"]["p0"]["windows"][0]["used_percent"], 10.0)
         self.assertEqual(on_disk["fetched_at"], cache["fetched_at"])
+
+    def test_sweeps_record_forecast_history_but_cached_reads_never_write_it(self) -> None:
+        quota_history = importlib.import_module("quota_plugin_under_test.quota_history")
+
+        now = datetime.now(timezone.utc)
+        reset = (now + timedelta(hours=2)).isoformat()
+        for at, used, label in ((now - timedelta(hours=1), 10, "Old label"), (now, 20, "New label")):
+            window = QuotaWindow(label, used, reset, key="daily-quota", window_seconds=86400)
+            clock = mock.Mock(wraps=datetime, now=lambda *_: at)
+            with mock.patch.object(qc, "datetime", clock), mock.patch.object(quota_history, "datetime", clock):
+                self._run({"fixture": lambda: QuotaResult(label="Fixture", windows=[window])})
+
+        raw = self._cache()["providers"]["fixture"]["windows"][0]
+        self.assertEqual(raw["key"], "daily-quota")
+        self.assertEqual(raw["window_seconds"], 86400)
+        self.assertNotIn("forecast", raw)
+        path = Path(self._tmp.name) / quota_history.HISTORY_FILENAME
+        saved = path.read_bytes()
+        self.assertEqual(len(json.loads(saved)["readings"]), 2)
+        with mock.patch.object(quota_history, "record_readings", side_effect=AssertionError("cached write")) as record:
+            window = qc.read_quota_cache()["providers"]["fixture"]["windows"][0]
+            self.assertEqual(window["forecast"]["rate_percent_per_hour"], 10)
+            self.assertEqual(window["forecast"]["projected_remaining"], 60)
+            self.assertEqual(window["label"], "New label")
+            record.assert_not_called()
+        self.assertEqual(path.read_bytes(), saved)
 
     def test_incomplete_registry_keeps_previous_providers(self) -> None:
         """A sweep that never tried a provider must not delete it."""
