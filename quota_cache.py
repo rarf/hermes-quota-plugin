@@ -64,6 +64,7 @@ from . import codex_special_reset
 logger = logging.getLogger(__name__)
 
 _CACHE_FILENAME = "quota_cache.json"
+_CODEX_OBSERVATIONS = "_codex_account_observations"
 _CACHE_LOCK = threading.Lock()
 # 30 minutes — footer drops stale data. Also used by CLI/quota command for staleness.
 MAX_AGE_S = 60 * 30
@@ -156,7 +157,14 @@ def iter_account_records(providers):
             yield name, record
 
 
-def _result_to_record(res: QuotaResult) -> dict[str, Any]:
+def _result_to_record(res: QuotaResult, observed_at: Optional[str] = None) -> dict[str, Any]:
+    fetched_at = datetime.now(timezone.utc).isoformat()
+    if res.observed_at is not None:
+        observed_at = datetime.fromtimestamp(res.observed_at, timezone.utc).isoformat()
+    elif res.unavailable_reason:
+        observed_at = None
+    else:
+        observed_at = observed_at if observed_at is not None else fetched_at
     record: dict[str, Any] = {
         "label": res.label,
         "plan": res.plan,
@@ -173,11 +181,19 @@ def _result_to_record(res: QuotaResult) -> dict[str, Any]:
             for w in res.windows
         ],
     }
+    if observed_at is not None:
+        record["observed_at"] = observed_at
+    if res._observation_key is not None:
+        record["_observation_key"] = res._observation_key
     if res.account_label:
         record["account_label"] = res.account_label
     if res.accounts:
-        record["accounts"] = [
-            ({
+        accounts = []
+        for account in res.accounts:
+            if not isinstance(account, QuotaAccount):
+                accounts.append(_result_to_record(account, observed_at or fetched_at))
+                continue
+            row = {
                 "id": account.id,
                 "label": account.label,
                 "plan": account.plan,
@@ -187,9 +203,13 @@ def _result_to_record(res: QuotaResult) -> dict[str, Any]:
                     {"label": w.label, "used_percent": w.used_percent, "reset_at": w.reset_at}
                     for w in account.windows
                 ],
-            } if isinstance(account, QuotaAccount) else _result_to_record(account))
-            for account in res.accounts
-        ]
+            }
+            if account.observed_at is not None:
+                row["observed_at"] = datetime.fromtimestamp(account.observed_at, timezone.utc).isoformat()
+            elif not account.unavailable_reason:
+                row["observed_at"] = observed_at or fetched_at
+            accounts.append(row)
+        record["accounts"] = accounts
     return record
 
 
@@ -264,6 +284,8 @@ def _expand_accounts(provider_id: str, record: Any) -> dict[str, Any]:
             "account_balances": [],
             "api_calls_available": None,
         }
+        if "observed_at" in account:
+            rows[key]["observed_at"] = account["observed_at"]
     return rows
 
 
@@ -275,6 +297,28 @@ def _unavailable_record(provider_id: str, reason: str) -> dict[str, Any]:
         "details": [],
         "windows": [],
     }
+
+
+def _carry_observation(record: dict[str, Any], previous: Any) -> None:
+    if not isinstance(previous, dict):
+        return
+    if record.get("unavailable_reason") and "observed_at" not in record and previous.get("observed_at"):
+        record["observed_at"] = previous["observed_at"]
+
+
+def _carry_codex_observations(record: dict[str, Any], previous: Any) -> dict[str, str]:
+    """Keep stable account fingerprints outside provider records and CLI JSON."""
+    previous = previous if isinstance(previous, dict) else {}
+    observations = {}
+    for account in record.get("accounts") or [record]:
+        key = account.pop("_observation_key", None)
+        if key is None:
+            continue
+        observed = account.get("observed_at") or previous.get(key)
+        if isinstance(observed, str):
+            account["observed_at"] = observed
+            observations[key] = observed
+    return observations
 
 
 def _codex_configured(providers: dict[str, Any]) -> bool:
@@ -358,7 +402,7 @@ def refresh_quota_cache(*, budget: Optional[float] = None) -> dict[str, Any]:
     Bounded by ``budget`` seconds (``REFRESH_BUDGET_S`` default) and run on
     daemon threads, so one hung provider can neither stretch the call nor hold
     the short-lived CLI process open: whatever finished is written, the rest is
-    recorded as ``timeout`` and drops the previous value. Fail-open per
+    recorded as ``timeout`` with the last known observation time. Fail-open per
     provider: a fetcher that raises, returns nothing, or misses the deadline
     leaves an ``unavailable_reason`` record rather than aborting the sweep.
     Returns the cache dict that was written.
@@ -480,8 +524,24 @@ def refresh_quota_cache(*, budget: Optional[float] = None) -> dict[str, Any]:
         with _CACHE_LOCK:
             # A sibling process may have written a newer announcement success
             # while this sweep ran; its entry is authoritative.
-            on_disk = read_quota_cache().get("codex_special_reset")
-            cache["codex_special_reset"] = _prefer_newer_special(on_disk, special)
+            on_disk = read_quota_cache()
+            cache["codex_special_reset"] = _prefer_newer_special(on_disk.get("codex_special_reset"), special)
+            previous_providers = on_disk["providers"]
+            for key, record in providers.items():
+                if key != "openai-codex":
+                    _carry_observation(record, previous_providers.get(key))
+            codex = providers.get("openai-codex", {})
+            previous_codex = on_disk.get(_CODEX_OBSERVATIONS)
+            if ("openai-codex" not in swept or
+                    (codex.get("unavailable_reason") and not codex.get("accounts")
+                     and "_observation_key" not in codex)):
+                # An outer fetch failure cannot tell which accounts are still configured.
+                if isinstance(previous_codex, dict):
+                    cache[_CODEX_OBSERVATIONS] = previous_codex
+            else:
+                observations = _carry_codex_observations(codex, previous_codex)
+                if observations:
+                    cache[_CODEX_OBSERVATIONS] = observations
             path = _cache_path()
             fd, tmp = tempfile.mkstemp(
                 prefix="." + os.path.basename(path) + ".", suffix=".tmp",

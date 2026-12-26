@@ -222,6 +222,23 @@ class MultiAccountFetchTests(unittest.TestCase):
         self.assertEqual(res.unavailable_reason, "no-credentials")
         self.assertEqual(res.accounts, [])
 
+    def test_live_account_does_not_inherit_a_cached_primary_timestamp(self):
+        cached_at = 100.0
+        live_at = 1000.0
+        usage = _payload(20.0)
+        cached = builtin._ObservedAnthropicPayload(usage, cached_at)
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_credentials(Path(tmp), "SYNTH-WORK")
+            entries = [{"id": "work", "label": "Work", "config_dir": tmp}]
+            with mock.patch.object(builtin, "_core_anthropic_token", return_value="SYNTH-PRIMARY"), \
+                 mock.patch.object(builtin, "_core_anthropic_is_oauth", return_value=True), \
+                 mock.patch.object(builtin, "_request_anthropic_usage",
+                                   side_effect=[(cached, None), (usage, None)]), \
+                 mock.patch.object(builtin.time, "time", return_value=live_at):
+                result = builtin._fetch_anthropic_multi(entries)
+        self.assertEqual(result.observed_at, cached_at)
+        self.assertEqual(result.accounts[0].observed_at, live_at)
+
 
 # --- dedup -------------------------------------------------------------------
 

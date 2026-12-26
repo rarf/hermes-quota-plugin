@@ -22,6 +22,19 @@
 Each fetcher is **fail-open**: a broken provider shows `unavailable (<reason>)`
 and never blocks the rest.
 
+### Cache timestamps
+
+Provider and account records can include `observed_at`, the UTC ISO-8601
+timestamp of the quota data. Live results use the fetch completion time.
+Anthropic results from the shared cache keep the source payload's timestamp.
+A failed fetch carries forward the last known timestamp when the plugin can
+match the provider or saved account to a previous observation. A first failure
+or an unmatched account has no previous timestamp to report.
+
+`hermes quota status --json --cached` adds `observed_age_s` in seconds at read
+time for each timestamped record, including nested accounts. The root
+`fetched_at` and `age_s` describe the sweep.
+
 ### Ollama
 
 Ollama Cloud quota is read from three endpoints, all documented since

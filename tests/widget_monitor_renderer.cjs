@@ -36,6 +36,7 @@ async function run(options = {}) {
   const jsx = (type, props, key) => typeof type === 'function' ? type(props || {}) : {type, props: props || {}, key: key ?? null};
   const atom = value => ({get: () => value, set: v => { value = v; }});
   let bundles = {};
+  const effectCleanups = [];
   const locale = options.locale || 'en';
   const translate = (key, ...args) => {
     const table = bundles[locale] || {};
@@ -97,7 +98,12 @@ async function run(options = {}) {
   }
   const context = {
     atom, jsx, jsxs: jsx, cn: (...args) => args.filter(Boolean).join(' '),
-    useValue: a => a.get(), useEffect: (fn) => { if (options.runEffects) fn(); }, useMemo: f => f(),
+    useValue: a => a.get(), useMemo: f => f(),
+    useEffect: (fn) => {
+      if (!options.runEffects) return;
+      const cleanup = fn();
+      if (typeof cleanup === 'function') effectCleanups.push(cleanup);
+    },
     useRef: v => ({current: v}), useState: v => [typeof v === 'function' ? v() : v, () => {}],
     usePluginI18n: () => translate,
     useQuery: queryResult,
@@ -147,6 +153,7 @@ async function run(options = {}) {
   }
   // Let fire-and-forget handlers (clipboard, openSession) settle.
   await new Promise(resolve => setTimeout(resolve, 10));
+  for (const cleanup of effectCleanups.reverse()) cleanup();
   return Object.assign(out, record, {storage: Object.fromEntries(storage)});
 }
 

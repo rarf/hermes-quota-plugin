@@ -1,7 +1,12 @@
 # Changelog
 
-Newest first. Each entry matches an annotated `vX.Y.Z` tag; the tag message is
+Newest first. Each release matches an annotated `vX.Y.Z` tag; the tag message is
 the release note.
+
+## Unreleased
+
+- Quota status reports when each provider and account was last observed. The
+  Desktop pane shows the age of older data and mutes stale cards individually.
 
 ## 3.1.0 — 2026-11-06
 

@@ -1,5 +1,7 @@
 """Stale Codex chips keep cached values visibly distinct from fresh quota."""
+import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from widget_harness import render, nodes, text, tooltip_text
 
 
@@ -76,11 +78,71 @@ class CodexStaleWidgetTests(unittest.TestCase):
 
     def test_stale_codex_does_not_participate_in_worst_percentage_ranking(self):
         data = payload(account(99), age=1000)
-        data['providers']['anthropic'] = {'windows': [
+        data['providers']['anthropic'] = {'observed_age_s': 0, 'windows': [
             {'label': 'Weekly', 'used_percent': 20}]}
         tree = render(component='status', statusMode='worst', data=data)
         self.assertIn('Anthropic 80%', text(tree))
         self.assertNotIn('OpenAI Codex', text(tree))
+
+
+class ProviderFreshnessWidgetTests(unittest.TestCase):
+    def test_a_new_pane_uses_the_shared_query_receipt_time(self):
+        data = {'age_s': 50, 'providers': {
+            'grok': account(15, observed_age_s=590),
+        }}
+        pane = render(data=data, dataUpdatedAt=int(time.time() * 1000) - 20000)
+        row = next(n for n in nodes(pane) if n.get('props', {}).get('data-provider') == 'grok')
+        self.assertIn('as of 10m ago', text(row))
+        self.assertTrue(row['props']['data-provider-stale'])
+
+    def test_stale_codex_headline_does_not_suppress_a_fresh_siblings_alert(self):
+        reset = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        accounts = [
+            {'label': label, 'observed_age_s': age, 'windows': [
+                {'label': 'Weekly', 'used_percent': 95, 'reset_at': reset}]}
+            for label, age in [('Older', 1200), ('Fresh', 20)]
+        ]
+        for mode in ('all', 'worst'):
+            with self.subTest(mode=mode):
+                tree = render(component='status', statusMode=mode,
+                              data=payload({'accounts': accounts}))
+                self.assertIn('Older', text(tree))
+                self.assertTrue(any('data-chip-alert' in n.get('props', {}) for n in nodes(tree)))
+
+    def test_pane_and_chips_use_provider_age(self):
+        reset = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        provider = {'windows': [{'label': 'Weekly', 'used_percent': 95, 'reset_at': reset}]}
+        data = {'age_s': 2, 'providers': {
+            'grok': {**provider, 'observed_age_s': 20},
+            'anthropic': {**provider, 'observed_age_s': 10800},
+        }}
+        pane = render(data=data, mode='clean')
+        rows = {n['props']['data-provider']: n for n in nodes(pane)
+                if 'data-provider' in n.get('props', {})}
+        self.assertNotIn('as of', text(rows['grok']))
+        self.assertNotIn('data-provider-stale', rows['grok']['props'])
+        self.assertIn('as of 3h ago', text(rows['anthropic']))
+        self.assertTrue(rows['anthropic']['props']['data-provider-stale'])
+        self.assertEqual(rows['anthropic']['props']['style']['opacity'], 0.7)
+
+        status = render(component='status', data=data)
+        buttons = [n for n in nodes(status) if n.get('type') == 'button']
+        alerts = [b['props']['aria-label'] for b in buttons
+                  if any('data-chip-alert' in n.get('props', {}) for n in nodes(b))]
+        self.assertEqual(len(alerts), 1)
+        self.assertIn('Grok', alerts[0])
+        placeholder = render(component='status', isPlaceholderData=True, data={
+            'age_s': 2, 'providers': {'grok': provider},
+        })
+        self.assertFalse(any('data-chip-alert' in n.get('props', {}) for n in nodes(placeholder)))
+
+    def test_failed_fetch_shows_prior_age_or_stays_stale_without_history(self):
+        for observation in ({'observed_age_s': 10800}, {}):
+            with self.subTest(observation=observation):
+                record = {'unavailable_reason': 'timeout', **observation}
+                tree = render(component='row', provider=record, id='grok', mode='clean')
+                self.assertTrue(tree['props']['data-provider-stale'])
+                self.assertEqual('as of 3h ago' in text(tree), bool(observation))
 
 
 if __name__ == '__main__':

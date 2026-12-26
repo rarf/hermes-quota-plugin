@@ -764,7 +764,7 @@ function balanceText(balance, locale) {
 
 function providerTone(provider) {
 	if (!provider) return "muted";
-	if (provider.unavailable_reason) return "muted";
+	if (provider.unavailable_reason || provider.display_stale) return "muted";
 	const r = worstWindow(provider);
 	if (r != null) return toneForRemaining(r);
 	const { available } = accountFacts(provider);
@@ -1222,7 +1222,9 @@ function readSnapshot(scope) {
 	try {
 		const raw = CTX.storage.get(quotaSnapshotKey(scope));
 		const parsed = raw ? JSON.parse(raw) : null;
-		return parsed && typeof parsed === "object" ? parsed : undefined;
+		if (!parsed || typeof parsed !== "object") return undefined;
+		const { snapshot_at_ms, ...data } = parsed;
+		return { data, receivedAt: Number.isFinite(snapshot_at_ms) ? snapshot_at_ms : undefined };
 	} catch {
 		return undefined;
 	}
@@ -1230,7 +1232,7 @@ function readSnapshot(scope) {
 
 function writeSnapshot(scope, data) {
 	try {
-		CTX.storage.set(quotaSnapshotKey(scope), JSON.stringify(data));
+		CTX.storage.set(quotaSnapshotKey(scope), JSON.stringify({ ...data, snapshot_at_ms: Date.now() }));
 	} catch {
 		/* storage unavailable — the poll still works, just no instant paint */
 	}
@@ -1328,7 +1330,8 @@ function useQuota() {
 	const scope = normalizeQuotaScope(owner);
 	const queryKey = quotaQueryKey(scope);
 	const intervalMs = Math.max(5, intervalSec) * 1000;
-	return useQuery({
+	const snapshot = readSnapshot(scope);
+	const query = useQuery({
 		queryKey,
 		queryFn: async () => {
 			const result = await quotaCli(scope, [
@@ -1366,7 +1369,7 @@ function useQuota() {
 			}
 			return data;
 		},
-		placeholderData: readSnapshot(scope),
+		placeholderData: snapshot?.data,
 		enabled: Boolean(scope),
 		refetchInterval: intervalMs,
 		// The user asked for this cadence; honour it while the window is
@@ -1375,6 +1378,7 @@ function useQuota() {
 		staleTime: Math.max(5_000, Math.floor(intervalMs / 2)),
 		retry: 1,
 	});
+	return { ...query, receivedAt: query.isPlaceholderData ? snapshot?.receivedAt : query.dataUpdatedAt || undefined };
 }
 
 // The bar is a clipped single line: a chip must never wrap or get squeezed.
@@ -1403,13 +1407,13 @@ function QuotaTip({ label, children }) {
 // ---- single worst chip (worst mode) ---------------------------------------
 
 function QuotaChipWithBar() {
-	const { data, isError, isPlaceholderData } = useQuota();
+	const { data, receivedAt, isError, isPlaceholderData } = useQuota();
 	// Formatters follow the payload's configured timezone.
 	noteDataTimeZone(data);
-	const stale = useCodexStale(data, isError || isPlaceholderData);
+	const freshness = useProviderFreshness(data, receivedAt, useNow(5_000), isError || isPlaceholderData);
 	const alerts = useQuotaChipAlerts();
 	const providers =
-		data && data.providers ? statusEntries(data.providers, stale) : [];
+		data && data.providers ? statusEntries(data.providers, freshness) : [];
 	const special = data && data.providers && isProviderEnabled("openai-codex") && data.providers["openai-codex"]
 		? codexSpecial(data) : null;
 	let worst = null;
@@ -1417,7 +1421,7 @@ function QuotaChipWithBar() {
 	let worstProvider = null;
 	for (const [pid, p] of providers) {
 		if (!isProviderEnabled(pid)) continue;
-		const r = p?.unavailable_reason ? null : p?.display_accounts ? p.display_remaining : worstWindow(p);
+		const r = p?.unavailable_reason || p?.display_stale ? null : p?.display_accounts ? p.display_remaining : worstWindow(p);
 		if (r == null) continue;
 		if (worst == null || r < worst) {
 			worst = r;
@@ -1428,7 +1432,7 @@ function QuotaChipWithBar() {
 	if (worst == null) {
 		// Unknown Codex cannot be ranked. Keep it alongside the existing
 		// balance-only fallback; money has no meaningful worst percentage.
-		const fallback = providers.filter(([pid, p]) => isProviderEnabled(pid) && (p?.display_accounts || accountFacts(p).balances.length));
+		const fallback = providers.filter(([pid, p]) => isProviderEnabled(pid) && (p?.display_accounts || accountFacts(p).balances.length || (p?.display_stale && worstWindow(p) != null)));
 		if (fallback.length === 1 && fallback[0][1]?.display_accounts) return jsx(ProviderChip, { pid: fallback[0][0], provider: fallback[0][1], alert: alerts(fallback[0][0], fallback[0][1]), special: fallback[0][0] === "openai-codex" ? special : null });
 		return fallback.length
 			? jsx("span", { className: "inline-flex h-full items-center", children: fallback.map(([pid, p]) => jsx(ProviderChip, { pid, provider: p, alert: alerts(pid, p), special: pid === "openai-codex" ? special : null, key: pid })) })
@@ -1438,7 +1442,7 @@ function QuotaChipWithBar() {
 	// urgent one across all of them.
 	const alert = mergeChipAlerts(providers.filter(([pid]) => isProviderEnabled(pid)).map(([pid, p]) => alerts(pid, p)));
 	const tone = toneForRemaining(worst);
-	const tip = makeWorstTip(worstLabel, worst, data && data.providers, stale, special);
+	const tip = makeWorstTip(worstLabel, worst, providers, special);
 	const valueText = worstLabel + " " + (worstProvider?.display_accounts ? codexValue(worst) : fmtPct(worst));
 	const button = jsxs("button", {
 		type: "button",
@@ -1490,26 +1494,35 @@ function codexValue(remaining) {
 	return remaining == null ? tr("valueUnknown") : remaining === 0 ? tr("credLocked") : remaining < 1 ? `<${fmtPct(1)}` : fmtPct(Math.round(remaining));
 }
 
-function useCodexStale(data, untrusted = false) {
-	const interval = useValue(refreshIntervalAtom);
-	const now = useNow(5_000);
-	const received = useRef({ data, at: now });
-	if (received.current.data !== data) received.current = { data, at: now };
-	const age = data?.age_s;
-	return untrusted || typeof age !== "number" || !Number.isFinite(age) || age < 0 || age + (now - received.current.at) / 1000 >= interval;
+function providerFreshness(provider, interval, elapsed = 0, cacheAge = null, untrusted = false) {
+	const observed = provider?.observed_age_s;
+	const rawAge = observed ?? (provider?.unavailable_reason ? null : cacheAge);
+	const age = Number.isFinite(rawAge) && rawAge >= 0 ? rawAge + elapsed : null;
+	return { age: observed == null ? null : age, stale: untrusted || age == null || age >= interval, interval };
 }
 
-function statusEntries(providers, stale = false) {
+function useProviderFreshness(data, receivedAt, now, untrusted = false) {
+	const interval = useValue(refreshIntervalAtom);
+	const received = useRef({ data, at: Date.now() });
+	if (received.current.data !== data) received.current = { data, at: Date.now() };
+	const at = receivedAt ?? received.current.at;
+	const elapsed = Math.max(0, now - at) / 1000;
+	return (provider) => providerFreshness(provider, interval, elapsed, data?.age_s, untrusted);
+}
+
+function statusEntries(providers, freshness) {
 	return Object.entries(providers || {}).map(([pid, provider]) => {
 		const accounts = pid === "openai-codex" && provider && !isUnconfigured(provider)
-			? providerEntries({ [pid]: provider }).map(([, p]) => p).filter(asProvider) : [];
-		if (!accounts.length) return [pid, provider];
+			? providerEntries({ [pid]: provider }).map(([, p]) => ({ ...p, display_stale: freshness(p).stale })) : [];
+		if (!accounts.length) {
+			return [pid, provider && freshness(provider).stale ? { ...provider, display_stale: true } : provider];
+		}
 		// A lone account needs no distinguishing name in the compact status bar.
 		// Preserve the original OpenAI Codex headline even with a saved label.
 		if (accounts.length === 1) accounts[0] = { ...accounts[0], account_label: "" };
 		const selected = accounts.find((a) => codexRemaining(a) !== 0) || accounts[0];
 		// Preserve cached display selection without ranking stale quota as fresh.
-		return [pid, { ...selected, display_selected_index: accounts.indexOf(selected), display_accounts: accounts, display_stale: stale, display_cached_remaining: codexRemaining(selected), display_remaining: stale ? null : codexRemaining(selected) }];
+		return [pid, { ...selected, display_selected_index: accounts.indexOf(selected), display_accounts: accounts, display_cached_remaining: codexRemaining(selected), display_remaining: selected.display_stale ? null : codexRemaining(selected) }];
 	});
 }
 
@@ -1539,9 +1552,9 @@ function codexAccountsTip(provider, special) {
 		const error = account.unavailable_reason ? ` · ${account.unavailable_reason}` : "";
 		const value = remaining > 0 ? tr("valueLeft", codexValue(remaining)) : codexValue(remaining);
 		const planText = account.plan ? ` · ${account.plan}` : "";
-		lines.push(`${marker} ${account.account_label || tr("accountN", index + 1)}${planText} · ${value}${provider.display_stale ? ` · ${tr("stale")}` : ""}${error}`);
+		lines.push(`${marker} ${account.account_label || tr("accountN", index + 1)}${planText} · ${value}${account.display_stale && remaining != null ? ` · ${tr("stale")}` : ""}${error}`);
 		// Keep historical/model-specific details in the pane, not in this summary.
-		if (provider.display_stale || account.unavailable_reason) continue;
+		if (account.display_stale || account.unavailable_reason) continue;
 		const windows = asWindowList(account.windows).filter((w) => ["Session", "Weekly"].includes(w.label));
 		for (const w of windows) {
 			const r = codexRemaining({ windows: [w] });
@@ -1560,7 +1573,7 @@ function codexAccountsTip(provider, special) {
 function ProviderChip({ pid, provider, alert = null, special = null }) {
 	const cachedRemaining = provider?.display_stale ? provider.display_cached_remaining : provider?.display_remaining;
 	const r = provider && provider.unavailable_reason ? null : provider?.display_accounts ? cachedRemaining : worstWindow(provider);
-	const staleValue = Boolean(provider?.display_accounts && provider.display_stale && r != null);
+	const staleValue = Boolean(provider?.display_stale && r != null);
 	const facts = accountFacts(provider);
 	const value = provider?.display_accounts ? codexValue(r) : provider && provider.unavailable_reason ? tr("valueUnavailable") : r != null ? fmtPct(r) : facts.balances.length ? facts.balances.map((b) => balanceText(b)).join(" · ") : facts.available === true ? tr("valueAvailable") : facts.available === false ? tr("valueUnavailable") : "—";
 	const tone = provider?.display_accounts ? (provider.display_stale ? "muted" : toneForRemaining(r)) : providerTone(provider);
@@ -1624,6 +1637,7 @@ function ProviderGroupChip({ base, entries, alert = null, special }) {
 	const tip = special ? `${baseTip}\n\n${specialTipLines(special).join("\n")}` : baseTip;
 	let limit = null;
 	for (const [pid, provider] of entries) {
+		if (provider?.display_stale) continue;
 		const w = limitingWindow(pid, provider);
 		if (w && (!limit || w.r < limit.r)) {
 			const account = typeof provider.account_label === "string" ? provider.account_label.trim() : "";
@@ -1668,14 +1682,13 @@ function ProviderGroupChip({ base, entries, alert = null, special }) {
 }
 
 // Keep other providers' window details; Codex uses its compact account summary.
-function makeWorstTip(worstLabel, worst, providersObj, stale = false, special = null) {
-	if (!providersObj) return tr("chipTip", worst, worstLabel, "");
+function makeWorstTip(worstLabel, worst, providers, special) {
 	const blocks = [];
 	let hasCodex = false;
-	for (const [pid, p] of statusEntries(providersObj, stale)) {
+	for (const [pid, p] of providers) {
 		if (!isProviderEnabled(pid) || (!p?.display_accounts && !isConfigured(p))) continue;
 		if (p?.display_accounts) hasCodex = true;
-		const lines = p?.display_accounts ? [makeProviderTip(pid, p)] : providerWindowLines(pid, p);
+		const lines = p?.display_accounts ? [makeProviderTip(pid, p)] : p?.display_stale ? [] : providerWindowLines(pid, p);
 		if (lines.length) blocks.push(lines.join("\n"));
 	}
 	if (blocks.length === 0) return tr("chipTip", worst, worstLabel, "");
@@ -1703,7 +1716,7 @@ function makeProviderTip(pid, provider, special) {
 	lines.push(...facts.balances.map((b) => tr("accountBalanceLine", balanceText(b))));
 	if (facts.available != null) lines.push(tr("apiCallsAvailable", facts.available));
 	if (provider.plan) lines.unshift(tr("planLine", provider.plan));
-	lines.unshift(name);
+	lines.unshift(provider.display_stale ? `${name} · ${tr("stale")}` : name);
 	if (details.length) lines.push(...details);
 	lines.push(tr("chipQuotaOpen"));
 	return lines.join("\n");
@@ -1741,10 +1754,10 @@ function providerWindowLines(pid, provider) {
 function StatusBar() {
 	const showStatusBar = useValue(showStatusBarAtom);
 	const mode = useValue(statusbarModeAtom);
-	const { data, isError, isPlaceholderData } = useQuota();
+	const { data, receivedAt, isError, isPlaceholderData } = useQuota();
 	// Formatters follow the payload's configured timezone.
 	noteDataTimeZone(data);
-	const stale = useCodexStale(data, isError || isPlaceholderData);
+	const freshness = useProviderFreshness(data, receivedAt, useNow(5_000), isError || isPlaceholderData);
 	const alerts = useQuotaChipAlerts();
 	if (!showStatusBar) return null;
 	if (mode === "worst") return jsx(QuotaChipWithBar, {});
@@ -1753,7 +1766,7 @@ function StatusBar() {
 	// Keep unavailable saved accounts visible alongside healthy siblings.
 	// A failed fetch (no-data) keeps its own slot as a muted light; only
 	// unconfigured providers stay hidden; visibility settings apply to all accounts.
-	const entries = statusEntries(data.providers, stale)
+	const entries = statusEntries(data.providers, freshness)
 		.filter(([pid]) => (!isError || pid === "openai-codex") && isProviderEnabled(pid))
 		.filter(([, p]) => p?.display_accounts || isConfigured(p) || isNoData(p));
 	if (entries.length === 0) return jsx(StatusDot, { tone: "muted" });
@@ -2112,9 +2125,15 @@ function WindowTile({ w, resetFormat }) {
 // One provider card: header (logo, name, health dot, plan pill), one compact
 // bar row per window, then forecasts, the used-% history chart and detail
 // lines. Unavailable providers render as a muted compact card.
-function ProviderRow({ id, provider, monitor, page = false, headerExtra, special }) {
+function ProviderRow({ id, provider, monitor, page = false, headerExtra, special, freshness }) {
 	const t = useQT();
 	const resetFormat = useValue(resetFormatAtom);
+	const { age, stale, interval } = freshness
+		? freshness(provider)
+		: providerFreshness(provider, REFRESH_INTERVAL_DEFAULT, 0, 0);
+	const ageLabel = age != null && age >= interval / 2
+		? jsx("span", { style: { ...UI.meta, flexShrink: 0 }, children: t("observedAgo", formatAgeSeconds(age)) })
+		: null;
 	// 'dense' = every window and detail line; 'clean' = just the rings and
 	// their reset times, except OpenRouter's essential key/wallet scope details.
 	const paneDetail = useValue(paneDetailAtom);
@@ -2136,12 +2155,15 @@ function ProviderRow({ id, provider, monitor, page = false, headerExtra, special
 		return jsxs("div", {
 			className: "flex flex-col gap-0.5 rounded-lg border px-3 py-2 opacity-60",
 			style: { ...cardStyle, background: "transparent" },
+			"data-provider": id,
+			"data-provider-stale": stale || undefined,
 			children: [
 				jsxs("div", {
 					style: UI.row,
 					children: [
 						jsx(ProviderBadge, { pid: id }),
 						jsx("span", { style: { ...UI.text, fontWeight: 500, ...UI.ellipsis, flex: "1 1 auto" }, children: displayName }),
+						ageLabel,
 						jsx("span", { style: { ...UI.faint, flexShrink: 0 }, children: t("unavailable", reason) }),
 						headerExtra || null,
 					],
@@ -2165,9 +2187,12 @@ function ProviderRow({ id, provider, monitor, page = false, headerExtra, special
 		return jsxs("div", {
 			className: "flex items-center gap-2 rounded-lg border px-3 py-2 opacity-60",
 			style: { ...cardStyle, background: "transparent" },
+			"data-provider": id,
+			"data-provider-stale": stale || undefined,
 			children: [
 				jsx(ProviderBadge, { pid: id }),
 				jsx("span", { style: { ...UI.text, fontWeight: 500 }, children: displayName }),
+				ageLabel,
 				jsx("span", { style: UI.faint, children: t("noData") }),
 				headerExtra || null,
 				special ? jsx(SpecialResetNotice, { special, key: "codex-special-reset" }) : null,
@@ -2175,7 +2200,7 @@ function ProviderRow({ id, provider, monitor, page = false, headerExtra, special
 		});
 	}
 
-	const tone = providerTone(provider);
+	const tone = stale ? "muted" : providerTone(provider);
 	const forecasts = monitor
 		? windows
 				.map((w) => ({ w, forecast: forecastFor(burnFor(monitor.burnMap, id, provider, w.label), w, monitor.nowSec) }))
@@ -2194,8 +2219,9 @@ function ProviderRow({ id, provider, monitor, page = false, headerExtra, special
 
 	return jsxs("div", {
 		className: "flex flex-col rounded-lg border px-3 py-2.5",
-		style: { ...cardStyle, gap: 10 },
+		style: { ...cardStyle, gap: 10, opacity: stale ? 0.7 : undefined },
 		"data-provider": id,
+		"data-provider-stale": stale || undefined,
 		children: [
 			jsxs("div", {
 				style: { ...UI.row, justifyContent: "space-between" },
@@ -2205,6 +2231,7 @@ function ProviderRow({ id, provider, monitor, page = false, headerExtra, special
 						children: [
 							jsx(ProviderBadge, { pid: id }),
 							jsx("span", { style: { ...UI.title, ...UI.ellipsis }, children: displayName }),
+							ageLabel,
 							jsx(Dot, { color: toneColor(tone), size: 6, tone }),
 							headerExtra || null,
 						],
@@ -2327,7 +2354,7 @@ function SettingsCard({ icon, title, note, children, footer, open = false }) {
 // visible at once. Showing an account never switches it. The provider-level
 // special notice stays nested in a card, attached once to the first account.
 // A lone row never reaches this component; the pane keeps its plain card path.
-function ProviderCardGroup({ entries, monitor, page = false, special }) {
+function ProviderCardGroup({ entries, monitor, page = false, special, freshness }) {
 	return jsx("div", {
 		"data-account-group": baseProviderId(entries[0][0]),
 		style: { ...UI.col, gap: 6 },
@@ -2337,7 +2364,7 @@ function ProviderCardGroup({ entries, monitor, page = false, special }) {
 				"data-account": account || providerDisplayName(pid, provider),
 				"data-account-tone": providerTone(provider),
 				style: { minWidth: 0 },
-				children: jsx(ProviderRow, { id: pid, provider, monitor, page, special: i === 0 ? special : null }),
+				children: jsx(ProviderRow, { id: pid, provider, monitor, page, special: i === 0 ? special : null, freshness }),
 			}, `${pid}-${i}`);
 		}),
 	});
@@ -2596,7 +2623,7 @@ function QuotaPane({ page = false } = {}) {
 	const t = useQT();
 	const qc = useQueryClient();
 	const [view, setView] = useState("list"); // 'list' | 'settings'
-	const { data, isError, isLoading } = useQuota();
+	const { data, receivedAt: quotaReceivedAt, isError, isLoading, isPlaceholderData } = useQuota();
 	// Formatters follow the payload's configured timezone.
 	noteDataTimeZone(data);
 	// Agent monitor tabs. Every hook runs unconditionally; the views only read
@@ -2609,11 +2636,12 @@ function QuotaPane({ page = false } = {}) {
 	const activeTab = monitorOn && MONITOR_VIEWS.includes(tab) && (tab !== "accounts" || accountsOn) ? tab : "quota";
 	const showForecast = Boolean(forecastOn && view !== "settings" && activeTab === "quota" && mon.snapshot);
 	const history = useMonitorHistory(mon.scope, showForecast);
-	useMonitorNotifier(mon.scope, data, mon.snapshot);
 	// Footer honesty: the backend reports the cache age (authoritative across
 	// machines, no clock skew), the ticker keeps it live, and the configured
 	// cadence is shown next to it so "60s" is verifiable at a glance.
 	const nowTick = useNow(5_000);
+	const freshness = useProviderFreshness(data, quotaReceivedAt, nowTick, isError || isPlaceholderData);
+	useMonitorNotifier(mon.scope, data, mon.snapshot, freshness);
 	const receivedAt = useRef(Date.now());
 	const pollSeconds = useValue(refreshIntervalAtom);
 	const liveSeconds = useValue(liveIntervalAtom);
@@ -2740,12 +2768,13 @@ function QuotaPane({ page = false } = {}) {
 							"stale-banner",
 						)
 					: null,
-				mon.snapshot ? jsx(AccountHints, { providers: data.providers }, "account-hints") : null,
+				mon.snapshot ? jsx(AccountHints, { providers: data.providers, isStale: (p) => freshness(p).stale }, "account-hints") : null,
 				...visible.map((group, index) => {
 					if (group.entries.length >= 2) {
 						return jsx(ProviderCardGroup, {
 							entries: group.entries,
 							monitor: monitorExtras, page,
+							freshness,
 							special: group.base === "openai-codex" ? special : null,
 							key: group.base,
 						});
@@ -2755,6 +2784,7 @@ function QuotaPane({ page = false } = {}) {
 						id,
 						provider: p,
 						monitor: monitorExtras, page,
+						freshness,
 						special: id === "openai-codex" ? special : null,
 						key: id === "openai-codex" ? `${id}-${index}` : id,
 					});
@@ -2776,6 +2806,7 @@ function QuotaPane({ page = false } = {}) {
 											id,
 											provider: p,
 											page,
+											freshness,
 											key: id === "openai-codex" ? `${id}-${index}` : id,
 										});
 									}),
@@ -3306,10 +3337,10 @@ function forecastFor(burn, window, nowSec = Date.now() / 1000) {
 }
 
 /** "work is nearly full, home has room" — several accounts of one provider. */
-function accountRoomHints(providers) {
+function accountRoomHints(providers, isStale = () => false) {
 	const groups = new Map();
 	for (const [pid, p] of providerEntries(providers)) {
-		if (!isConfigured(p) || !isProviderEnabled(pid)) continue;
+		if (!isConfigured(p) || !isProviderEnabled(pid) || isStale(p)) continue;
 		const base = baseProviderId(pid);
 		if (!groups.has(base)) groups.set(base, []);
 		groups.get(base).push([pid, p]);
@@ -3383,12 +3414,13 @@ function monitorNotifications(input, prev, nowSec = Date.now() / 1000) {
 	const notes = [];
 	const push = (kind, key, title, body, target) => notes.push({ kind, key, title, body, target: target || null });
 	const providers = asObject(input && input.providers);
+	const isStale = input?.isQuotaStale || (() => false);
 	const snapshot = asObject(input && input.snapshot);
 	const live = asObject(snapshot.live);
 
 	// Quota thresholds, per provider window and reset period.
 	for (const [pid, p] of providerEntries(providers)) {
-		if (!isConfigured(p) || !isProviderEnabled(pid)) continue;
+		if (!isConfigured(p) || !isProviderEnabled(pid) || isStale(p)) continue;
 		const name = providerDisplayName(pid, p);
 		for (const w of asWindowList(p.windows)) {
 			const used = finiteNumber(w.used_percent);
@@ -3411,7 +3443,7 @@ function monitorNotifications(input, prev, nowSec = Date.now() / 1000) {
 			}
 		}
 	}
-	for (const hint of accountRoomHints(providers)) {
+	for (const hint of accountRoomHints(providers, isStale)) {
 		if (state.hint[hint.key]) continue;
 		state.hint[hint.key] = true;
 		if (on("quota")) push("hint", hint.key, tr("accountHint", hint.full, hint.used, hint.room), tr("accountHintBody", hint.window, hint.left, hint.room));
@@ -3544,7 +3576,7 @@ function notifierStorageKey(scope) {
 }
 
 /** Apply the rules for one poll and post the OS notifications. Returns them. */
-function runMonitorNotifier(scope, providers, snapshot, history) {
+function runMonitorNotifier(scope, providers, snapshot, history, isQuotaStale) {
 	if (!CTX || !scope || !asMonitorPayload(snapshot)) return [];
 	const runKey = `${scope.connectionId}|${scope.profile}`;
 	if (_lastNotifierRun && _lastNotifierRun.key === runKey && _lastNotifierRun.snapshot === snapshot && _lastNotifierRun.providers === providers) return [];
@@ -3562,6 +3594,7 @@ function runMonitorNotifier(scope, providers, snapshot, history) {
 	const { notes, state } = monitorNotifications(
 		{
 			providers,
+			isQuotaStale,
 			snapshot,
 			burnMap: monitorBurnMap(snapshot, history),
 			settings,
@@ -3594,12 +3627,12 @@ function runMonitorNotifier(scope, providers, snapshot, history) {
 	return notes;
 }
 
-function useMonitorNotifier(scope, quotaData, snapshot) {
+function useMonitorNotifier(scope, quotaData, snapshot, freshness) {
 	useEffect(() => {
 		if (!snapshot) return;
 		const providers = quotaData && quotaData.providers ? quotaData.providers : null;
-		runMonitorNotifier(scope, providers, snapshot);
-	}, [scope && scope.connectionId, scope && scope.profile, snapshot, quotaData]);
+		runMonitorNotifier(scope, providers, snapshot, undefined, (provider) => freshness(provider).stale);
+	}, [scope && scope.connectionId, scope && scope.profile, snapshot, quotaData, freshness]);
 }
 
 // ---- open actions ----
@@ -4571,9 +4604,9 @@ function ForecastLine({ forecast }) {
 	return jsx("div", { style: { fontSize: "0.6875rem", color, ...UI.num }, "data-forecast": forecast.fills ? "fills" : "ok", children: text });
 }
 
-function AccountHints({ providers }) {
+function AccountHints({ providers, isStale }) {
 	const t = useQT();
-	const hints = accountRoomHints(providers);
+	const hints = accountRoomHints(providers, isStale);
 	if (!hints.length) return null;
 	return jsx("div", {
 		style: { ...UI.col, gap: 4 },
@@ -4779,7 +4812,13 @@ function useQuotaChipAlerts() {
 	const mon = useMonitor();
 	const nowMs = useNow(30_000);
 	const burnMap = on && mon.snapshot ? monitorBurnMap(mon.snapshot, null) : null;
-	return (pid, provider) => (on ? quotaChipAlert(pid, provider, burnMap, nowMs / 1000) : null);
+	return (pid, provider) => {
+		if (!on) return null;
+		const nowSec = nowMs / 1000;
+		return provider?.display_accounts
+			? mergeChipAlerts(provider.display_accounts.map((account) => quotaChipAlert(pid, account, burnMap, nowSec)))
+			: quotaChipAlert(pid, provider, burnMap, nowSec);
+	};
 }
 
 function ChipAlert({ alert }) {
@@ -5013,11 +5052,12 @@ function MonitorStatus() {
 	const show = useValue(agentsChipAtom);
 	const showBar = useValue(showStatusBarAtom);
 	const spark = useValue(chipSparkAtom);
-	const { data } = useQuota();
+	const { data, receivedAt, isError, isPlaceholderData } = useQuota();
 	// Formatters follow the payload's configured timezone.
 	noteDataTimeZone(data);
 	const mon = useMonitor();
-	useMonitorNotifier(mon.scope, data, mon.snapshot);
+	const freshness = useProviderFreshness(data, receivedAt, useNow(5_000), isError || isPlaceholderData);
+	useMonitorNotifier(mon.scope, data, mon.snapshot, freshness);
 	const flash = useAttentionFlash(mon.scope, mon.snapshot);
 	if (!show || !showBar || !mon.snapshot) return null;
 	const live = asObject(mon.snapshot.live);
@@ -7470,6 +7510,7 @@ const I18N_EN = {
 	tokensPerMinN: (n) => `${n} tokens/min`,
 	quotaCardTitle: "Quota windows",
 	checkedAgo: (age) => `checked ${age} ago`,
+	observedAgo: (age) => `as of ${age} ago`,
 	costCardTitle: "Spend",
 	monthEnd: "Month-end",
 	topModelsToday: "Top models · today",
@@ -7910,6 +7951,7 @@ const I18N_TR = {
 	tokensPerMinN: (n) => `${n} token/dk`,
 	quotaCardTitle: "Kota pencereleri",
 	checkedAgo: (age) => `${age} önce bakıldı`,
+	observedAgo: (age) => `${age} önceki veri`,
 	costCardTitle: "Harcama",
 	monthEnd: "Ay sonu",
 	topModelsToday: "En çok harcayan modeller · bugün",
@@ -8372,6 +8414,7 @@ const I18N_DE = {
 	tokensPerMinN: (n) => `${n} Tokens/Min.`,
 	quotaCardTitle: "Kontingentfenster",
 	checkedAgo: (age) => `geprüft vor ${age}`,
+	observedAgo: (age) => `Stand vor ${age}`,
 	costCardTitle: "Ausgaben",
 	monthEnd: "Monatsende",
 	topModelsToday: "Top-Modelle · heute",
@@ -8812,6 +8855,7 @@ const I18N_ES = {
 	tokensPerMinN: (n) => `${n} tokens/min`,
 	quotaCardTitle: "Ventanas de cuota",
 	checkedAgo: (age) => `consultado hace ${age}`,
+	observedAgo: (age) => `datos de hace ${age}`,
 	costCardTitle: "Gasto",
 	monthEnd: "Fin de mes",
 	topModelsToday: "Modelos principales · hoy",
@@ -9252,6 +9296,7 @@ const I18N_FR = {
 	tokensPerMinN: (n) => `${n} jetons/min`,
 	quotaCardTitle: "Fenêtres de quota",
 	checkedAgo: (age) => `vérifié il y a ${age}`,
+	observedAgo: (age) => `données d’il y a ${age}`,
 	costCardTitle: "Dépenses",
 	monthEnd: "Fin de mois",
 	topModelsToday: "Top modèles · aujourd'hui",
@@ -9692,6 +9737,7 @@ const I18N_RU = {
 	tokensPerMinN: (n) => `${n} токенов/мин`,
 	quotaCardTitle: "Окна квот",
 	checkedAgo: (age) => `проверено ${age} назад`,
+	observedAgo: (age) => `данные ${age} назад`,
 	costCardTitle: "Расходы",
 	monthEnd: "Конец месяца",
 	topModelsToday: "Топ моделей · сегодня",
@@ -10132,6 +10178,7 @@ const I18N_JA = {
 	tokensPerMinN: (n) => `${n} トークン/分`,
 	quotaCardTitle: "クォータウィンドウ",
 	checkedAgo: (age) => `${age}前に確認`,
+	observedAgo: (age) => `${age}前のデータ`,
 	costCardTitle: "支出",
 	monthEnd: "月末",
 	topModelsToday: "上位モデル · 今日",
@@ -10572,6 +10619,7 @@ const I18N_ZH = {
 	tokensPerMinN: (n) => `${n} token/分钟`,
 	quotaCardTitle: "额度窗口",
 	checkedAgo: (age) => `${age}前检查`,
+	observedAgo: (age) => `${age}前的数据`,
 	costCardTitle: "支出",
 	monthEnd: "月底",
 	topModelsToday: "费用最高的模型 · 今天",
@@ -11012,6 +11060,7 @@ const I18N_ZH_HANT = {
 	tokensPerMinN: (n) => `${n} token/分鐘`,
 	quotaCardTitle: "額度視窗",
 	checkedAgo: (age) => `${age}前檢查`,
+	observedAgo: (age) => `${age}前的資料`,
 	costCardTitle: "支出",
 	monthEnd: "月底",
 	topModelsToday: "費用最高的模型 · 今天",
@@ -11452,6 +11501,7 @@ const I18N_AR = {
 	tokensPerMinN: (n) => `${n} رمز/دقيقة`,
 	quotaCardTitle: "نوافذ الحصة",
 	checkedAgo: (age) => `فُحصت منذ ${age}`,
+	observedAgo: (age) => `بيانات منذ ${age}`,
 	costCardTitle: "الإنفاق",
 	monthEnd: "نهاية الشهر",
 	topModelsToday: "أعلى النماذج · اليوم",

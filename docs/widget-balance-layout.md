@@ -4,6 +4,11 @@ The pane has one bounded scroll region for provider cards and notices. The heade
 and checked-time footer do not shrink. Card sizing and overflow rules are inline
 because plugin-only Tailwind classes may not exist in the host's compiled CSS.
 
+Each provider or account card shows `as of <age> ago` once its data is at
+least half a refresh interval old. The card is muted at a full interval.
+If a fetch fails, the card can show the last known observation age alongside
+the failure reason. The footer's checked time reports when the sweep ran.
+
 ## Offline rendering
 
 ```sh
