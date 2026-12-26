@@ -21,6 +21,7 @@ from . import grok  # noqa: F401
 from . import antigravity  # noqa: F401
 from . import builtin  # noqa: F401
 from . import openrouter  # noqa: F401
+from . import openkodo  # noqa: F401
 from . import kimi  # noqa: F401
 from . import gemini  # noqa: F401
 from . import opencode_go  # noqa: F401
