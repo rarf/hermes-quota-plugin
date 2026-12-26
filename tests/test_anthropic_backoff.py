@@ -181,6 +181,153 @@ class AnthropicBackoffTests(unittest.TestCase):
         self.assertIsNone(payload)
         self.assertEqual(reason, "http-429")
 
+    # -- Retry-After ---------------------------------------------------------
+
+    def _cooldown_after_429(self, retry_after):
+        with mock.patch.object(builtin, "urlopen_no_redirect",
+                               mock.Mock(side_effect=_http_error_with(429, retry_after=retry_after))):
+            before = time.time()
+            builtin._request_anthropic_usage("tok-a")
+        until = json.loads(self.state.read_text())[builtin._backoff_key("tok-a")]
+        return until - before
+
+    def test_429_honours_retry_after_longer_than_the_floor(self):
+        wait = self._cooldown_after_429("3320")
+        self.assertAlmostEqual(wait, 3320, delta=5)
+        self.assertTrue(builtin._anthropic_cooling_down("tok-a"))
+
+    def test_429_retry_after_http_date_form(self):
+        from email.utils import formatdate
+
+        wait = self._cooldown_after_429(formatdate(time.time() + 7200, usegmt=True))
+        self.assertAlmostEqual(wait, 7200, delta=5)
+
+    def test_429_without_useful_retry_after_uses_the_floor(self):
+        for value in (None, "0", "-5", "soon", "nan", "inf"):
+            with self.subTest(value=value):
+                if self.state.exists():
+                    self.state.unlink()
+                wait = self._cooldown_after_429(value)
+                self.assertAlmostEqual(wait, builtin._ANTHROPIC_RATE_LIMIT_COOLDOWN_S, delta=5)
+
+    def test_429_retry_after_is_capped(self):
+        wait = self._cooldown_after_429(str(10 ** 7))
+        self.assertAlmostEqual(wait, builtin._ANTHROPIC_RATE_LIMIT_MAX_COOLDOWN_S, delta=5)
+        # The capped value must survive the loader's clock-jump ceiling.
+        self.assertTrue(builtin._anthropic_cooling_down("tok-a"))
+
+    def test_cap_matches_the_monitor_reader(self):
+        from quota_monitor import accounts
+
+        self.assertEqual(builtin._ANTHROPIC_RATE_LIMIT_MAX_COOLDOWN_S,
+                         accounts.ANTHROPIC_COOLDOWN_CAP_S)
+
+
+_SCOPE_BODY = json.dumps({"error": {
+    "details": {"error_code": "oauth_scope_insufficient", "error_visibility": "user_facing",
+                "match": "any", "required_scopes": ["user:profile", "user:office"]},
+    "message": "OAuth token does not meet scope requirement any_of(user:profile, user:office)",
+    "type": "permission_error"}}).encode()
+
+
+def _http_error_with(code, *, retry_after=None, body=b""):
+    import email.message
+    import io
+
+    headers = email.message.Message()
+    if retry_after is not None:
+        headers["Retry-After"] = retry_after
+    return urllib.error.HTTPError(builtin._ANTHROPIC_USAGE_URL, code, "x", headers, io.BytesIO(body))
+
+
+class AnthropicScopeTests(unittest.TestCase):
+    """A setup-token (``user:inference`` only) gets a 403 scope refusal."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.state = Path(self._tmp.name) / "quota_anthropic_backoff.json"
+        self.scope = Path(self._tmp.name) / builtin._ANTHROPIC_SCOPE_FILENAME
+        self.patch_path = mock.patch.object(
+            builtin, "_backoff_state_path", return_value=str(self.state)
+        )
+        self.patch_path.start()
+
+    def tearDown(self):
+        self.patch_path.stop()
+        self._tmp.cleanup()
+
+    def _refuse(self):
+        return mock.Mock(side_effect=lambda *a, **k: (_ for _ in ()).throw(
+            _http_error_with(403, body=_SCOPE_BODY)))
+
+    def test_scope_refusal_is_reported_and_remembered(self):
+        opener = self._refuse()
+        with mock.patch.object(builtin, "urlopen_no_redirect", opener):
+            payload, reason = builtin._request_anthropic_usage("SECRET-SETUP-TOKEN")
+            self.assertIsNone(payload)
+            self.assertEqual(reason, "scope-insufficient")
+            _p, again = builtin._request_anthropic_usage("SECRET-SETUP-TOKEN")
+        self.assertEqual(again, "scope-insufficient")
+        self.assertEqual(opener.call_count, 1, "a refused token must not be re-asked")
+        text = self.scope.read_text()
+        self.assertNotIn("SECRET-SETUP-TOKEN", text)
+        self.assertIn(builtin._backoff_key("SECRET-SETUP-TOKEN"), text)
+        self.assertFalse(self.state.exists(), "a scope refusal is not a rate-limit cooldown")
+
+    def test_scope_refusal_is_per_token(self):
+        with mock.patch.object(builtin, "urlopen_no_redirect", self._refuse()):
+            builtin._request_anthropic_usage("tok-setup")
+        with mock.patch.object(builtin, "urlopen_no_redirect", return_value=_ok_response()) as op:
+            _payload, reason = builtin._request_anthropic_usage("tok-full-login")
+        self.assertIsNone(reason)
+        self.assertEqual(op.call_count, 1)
+
+    def test_scope_refusal_is_rechecked_after_the_window(self):
+        with mock.patch.object(builtin, "urlopen_no_redirect", self._refuse()):
+            builtin._request_anthropic_usage("tok-a")
+        key = builtin._backoff_key("tok-a")
+        old = time.time() - builtin._ANTHROPIC_SCOPE_RECHECK_S - 10
+        self.scope.write_text(json.dumps({key: old}))
+        with mock.patch.object(builtin, "urlopen_no_redirect", return_value=_ok_response()) as op:
+            _payload, reason = builtin._request_anthropic_usage("tok-a")
+        self.assertIsNone(reason)
+        self.assertEqual(op.call_count, 1)
+
+    def test_corrupt_scope_state_fails_open(self):
+        for body in ("not json{", "[1]", '{"%s": "x"}' % builtin._backoff_key("tok-a"),
+                     '{"%s": Infinity}' % builtin._backoff_key("tok-a")):
+            with self.subTest(body=body):
+                self.scope.write_text(body)
+                with mock.patch.object(builtin, "urlopen_no_redirect", return_value=_ok_response()) as op:
+                    _payload, reason = builtin._request_anthropic_usage("tok-a")
+                self.assertIsNone(reason)
+                self.assertEqual(op.call_count, 1)
+
+    def test_other_403_bodies_stay_auth_failed(self):
+        for body in (b"", b"not json", json.dumps({"error": {"type": "permission_error",
+                                                             "message": "forbidden"}}).encode()):
+            with self.subTest(body=body):
+                with mock.patch.object(builtin, "urlopen_no_redirect",
+                                       mock.Mock(side_effect=_http_error_with(403, body=body))):
+                    _payload, reason = builtin._request_anthropic_usage("tok-a")
+                self.assertEqual(reason, "auth-failed")
+                self.assertFalse(self.scope.exists())
+
+    def test_single_account_card_explains_the_refusal(self):
+        with mock.patch.object(builtin, "_core_anthropic_token", return_value="tok-a"), \
+                mock.patch.object(builtin, "_core_anthropic_is_oauth", return_value=True), \
+                mock.patch.object(builtin, "_claude_accounts_setting", return_value=([], False)), \
+                mock.patch.object(builtin, "urlopen_no_redirect", self._refuse()):
+            result = builtin._fetch_anthropic()
+        self.assertEqual(result.unavailable_reason, "scope-insufficient")
+        self.assertEqual(result.details, [builtin._ANTHROPIC_SCOPE_DETAIL])
+        self.assertIn("user:profile", result.details[0])
+
+    def test_monitor_classifies_scope_refusal_as_reauth(self):
+        from quota_monitor import accounts
+
+        self.assertIn("scope-insufficient", accounts.REAUTH_REASONS)
+
 
 if __name__ == "__main__":
     unittest.main()
