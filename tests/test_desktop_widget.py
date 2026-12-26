@@ -125,7 +125,13 @@ class ZaiIconStaticTests(unittest.TestCase):
         # The plugin is loaded uncompiled: raw JSX would be a syntax error
         # under `node --check` and must never appear.
         self.assertNotIn("=> <", self.source)
-        self.assertNotIn("</", self.source.replace("</path>", "").replace("</svg>", ""))
+        self.assertNotIn(
+            "</",
+            self.source.replace("</path>", "")
+            .replace("</svg>", "")
+            .replace("</defs>", "")
+            .replace("</linearGradient>", ""),
+        )
 
 
 if __name__ == "__main__":

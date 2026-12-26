@@ -11,6 +11,7 @@
 | `kimi` | Hermes `kimi-coding` auth (dotenv/pool) or `~/kimi_session.json` | Session (5h), Monthly, and rate windows from `api.kimi.com/coding/v1/usages` |
 | `openrouter` | Hermes native API key + saved credential pool | Per-key caps/usage and one explicitly scoped account wallet; see below |
 | `deepseek` | Native DeepSeek API key | Account balances in USD/CNY and API-call availability, no fabricated percentage |
+| `omp_pass` | Hermes declared provider `providers.omp_pass` API key (`STENCIL_API_KEY`) | OMP Pass (Stencil Cloud): plan plus rolling 5-hour (`5h`) and weekly (`Weekly`) windows, plan renewal date (`Renews:`) and banked resets (`Banked resets:` and earliest expiry) from `GET https://cloud.stencil.so/v1/usage`. Requires explicit `User-Agent: hermes-quota-plugin/3.1.0`; Cloudflare rejects urllib's default UA with 403/1010. |
 | `opencode-go` | API key | See the OpenCode note below |
 | `zai` | Z.ai API key | GLM Coding Plan Session, Weekly and web-tools windows |
 | `commandcode` | Command Code CLI `~/.commandcode/auth.json`, then Hermes `commandcode` API-key auth | 5h, Weekly, and a known-plan Cycle window |
