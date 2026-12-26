@@ -50,6 +50,7 @@ _PROVIDER_NAMES = {
     "openai-codex": "OpenAI Codex",
     "nous": "Nous Portal",
     "openrouter": "OpenRouter",
+    "openkodo": "OpenKodo",
     "deepseek": "DeepSeek",
     "experientiallabs": "Experiential Labs",
     "gemini": "Google Gemini",
