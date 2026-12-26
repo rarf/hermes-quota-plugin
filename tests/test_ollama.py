@@ -1089,8 +1089,8 @@ class WidgetMetaTests(unittest.TestCase):
         svgs = svgs[:svgs.index("\n};")]
         meta = src[src.index("const PROVIDER_META"):]
         meta = meta[:meta.index("\n};")]
-        svg_keys = set(_re.findall(r'^\t"?([a-z0-9-]+)"?: \{', svgs, _re.M))
-        meta_keys = set(_re.findall(r'^\t"?([a-z0-9-]+)"?: \{ name:', meta, _re.M))
+        svg_keys = set(_re.findall(r'^\t"?([a-z0-9_-]+)"?: \{', svgs, _re.M))
+        meta_keys = set(_re.findall(r'^\t"?([a-z0-9_-]+)"?: \{ name:', meta, _re.M))
         from quota_providers import PROVIDER_FETCHERS
 
         missing = {p for p in PROVIDER_FETCHERS} - svg_keys

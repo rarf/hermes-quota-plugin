@@ -63,6 +63,7 @@ _PROVIDER_NAMES = {
     "antigravity": "Antigravity",
     "minimax": "MiniMax",
     "ollama": "Ollama",
+    "omp_pass": "OMP Pass",
 }
 
 # Words a user actually types for a provider. Only used to resolve a
@@ -76,6 +77,7 @@ _PROVIDER_ALIASES = {
     "moonshot": "kimi",
     "xai": "grok",
     "opencode": "opencode-go",
+    "omp": "omp_pass",
 }
 
 # A row with no credential is a provider this machine has never configured: it
