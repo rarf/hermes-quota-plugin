@@ -73,6 +73,7 @@ Contract rules (all enforced in review):
   `build_unavailable("<provider>", "<machine-readable-reason>")`. Reasons use
   kebab-case: `no-credentials`, `auth-failed`, `http-429`, `rate-limited`, `parse-pending`.
   `rate-limited` means a cooldown after an earlier HTTP 429 on the same credential; no request was sent.
+  `scope-insufficient` means the vendor refused the credential's OAuth scope for this read (Anthropic setup tokens).
 - **`unavailable_reason` must be truthful.** `no-data` (asked, got nothing),
   `no-credentials` (nothing to auth with), `opt-in-disabled` (user turned it
   off) mean different things to users staring at the muted card.

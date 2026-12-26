@@ -212,11 +212,34 @@ def parse_anthropic_scoped_limits(payload: Any) -> list[QuotaWindow]:
     return windows
 
 
-# After an HTTP 429 from the usage endpoint, stop reading that account for this
-# long. The widget refreshes on a timer, so without a cooldown every cycle
-# re-hits a rate-limited endpoint. Keyed by a token digest, never the token.
+# After an HTTP 429 from the usage endpoint, stop reading that account for at
+# least this long. The widget refreshes on a timer, so without a cooldown every
+# cycle re-hits a rate-limited endpoint. Keyed by a token digest, never the token.
 _ANTHROPIC_RATE_LIMIT_COOLDOWN_S = 30 * 60
+# The endpoint's 429 carries a ``Retry-After`` (seen live: 257 s up to ~3600 s).
+# Retrying before it passes keeps the token rate-limited indefinitely, so the
+# cooldown is the longer of the floor above and that header, capped here so a
+# garbage value cannot become a silent self-ban. Same cap as
+# ``quota_monitor.accounts.ANTHROPIC_COOLDOWN_CAP_S``, which reads this state.
+_ANTHROPIC_RATE_LIMIT_MAX_COOLDOWN_S = 6 * 60 * 60
 _ANTHROPIC_BACKOFF_FILENAME = "quota_anthropic_backoff.json"
+
+# A 403 ``oauth_scope_insufficient`` means this token can never read usage: a
+# ``claude setup-token`` token (often exported as CLAUDE_CODE_OAUTH_TOKEN) is
+# minted with ``user:inference`` only, and the endpoint wants ``user:profile``.
+# Re-asking on every refresh earns nothing but 429s, so the refusal is remembered
+# per token digest and re-checked once a day; a different token is read at once.
+_ANTHROPIC_SCOPE_RECHECK_S = 24 * 60 * 60
+_ANTHROPIC_SCOPE_FILENAME = "quota_anthropic_scope.json"
+_ANTHROPIC_SCOPE_REASON = "scope-insufficient"
+_ANTHROPIC_SCOPE_DETAIL = (
+    "Anthropic refuses usage reads for this token: it lacks the user:profile "
+    "scope. Tokens from `claude setup-token` (e.g. CLAUDE_CODE_OAUTH_TOKEN) are "
+    "inference-only. Sign in to Claude Code (`claude`, then `/login`) so a full, "
+    "refreshable login exists; Hermes prefers it over a static token. Usage is "
+    "read again automatically once the token changes."
+)
+_MAX_ERROR_BODY_BYTES = 4096
 
 
 def _shared_state_home() -> str:
@@ -465,9 +488,9 @@ def _load_backoff(*, for_update: bool = False) -> dict[str, float]:
     import time
 
     # Reject non-finite values (Infinity/1e999 parse as inf and would lock the
-    # account forever) and anything later than one cooldown from now (clock
-    # jumps). Bool is an int subclass, so it is excluded explicitly.
-    ceiling = time.time() + _ANTHROPIC_RATE_LIMIT_COOLDOWN_S
+    # account forever) and anything later than the longest cooldown from now
+    # (clock jumps). Bool is an int subclass, so it is excluded explicitly.
+    ceiling = time.time() + _ANTHROPIC_RATE_LIMIT_MAX_COOLDOWN_S
     out: dict[str, float] = {}
     for key, value in data.items():
         number = _state_number(value)
@@ -509,16 +532,52 @@ def _anthropic_cooling_down(token: str) -> bool:
     return state.get(_backoff_key(token), 0.0) > now
 
 
-def _open_anthropic_cooldown(token: str, *, deadline=None) -> None:
+def _retry_after_seconds(headers) -> Optional[float]:
+    """Positive ``Retry-After`` in seconds, or None when it says nothing usable.
+
+    Accepts delta-seconds and the HTTP-date form. Missing, zero, negative,
+    non-finite or unparsable values are "no advice", never "retry now".
+    """
+    try:
+        raw = headers.get("Retry-After") if headers is not None else None
+    except Exception:  # noqa: BLE001 - odd header containers are no advice
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    raw = raw.strip()
+    try:
+        seconds = float(raw)
+    except ValueError:
+        try:
+            import time
+            from email.utils import parsedate_to_datetime
+
+            when = parsedate_to_datetime(raw)
+            seconds = when.timestamp() - time.time()
+        except Exception:  # noqa: BLE001 - garbage header is no advice
+            return None
+    if not math.isfinite(seconds) or seconds <= 0:
+        return None
+    return seconds
+
+
+def _rate_limit_cooldown_s(retry_after: Optional[float]) -> float:
+    if retry_after is None:
+        return float(_ANTHROPIC_RATE_LIMIT_COOLDOWN_S)
+    return float(min(_ANTHROPIC_RATE_LIMIT_MAX_COOLDOWN_S,
+                     max(_ANTHROPIC_RATE_LIMIT_COOLDOWN_S, retry_after)))
+
+
+def _open_anthropic_cooldown(token: str, *, deadline=None, retry_after: Optional[float] = None) -> None:
     import time
 
     deadline = time.monotonic() + .25 if deadline is None else deadline
     with _anthropic_state_lock(_backoff_state_path() + '.lock', deadline) as acquired:
         if acquired is True:
-            _open_anthropic_cooldown_locked(token)
+            _open_anthropic_cooldown_locked(token, retry_after=retry_after)
 
 
-def _open_anthropic_cooldown_locked(token: str) -> None:
+def _open_anthropic_cooldown_locked(token: str, *, retry_after: Optional[float] = None) -> None:
     import time
 
     now = time.time()
@@ -526,8 +585,93 @@ def _open_anthropic_cooldown_locked(token: str) -> None:
         state = {k: v for k, v in _load_backoff(for_update=True).items() if v > now}
     except Exception:  # noqa: BLE001 - uncertain reads must not replace state
         return
-    state[_backoff_key(token)] = now + _ANTHROPIC_RATE_LIMIT_COOLDOWN_S
+    state[_backoff_key(token)] = now + _rate_limit_cooldown_s(retry_after)
     _save_backoff(state)
+
+
+def _scope_state_path() -> str:
+    # Beside the backoff state, so whatever relocates that file relocates this.
+    return os.path.join(os.path.dirname(_backoff_state_path()) or ".", _ANTHROPIC_SCOPE_FILENAME)
+
+
+def _is_scope_refusal(body: bytes) -> bool:
+    """True for the endpoint's 403 ``oauth_scope_insufficient`` answer."""
+    try:
+        data = json.loads(body)
+    except Exception:  # noqa: BLE001 - not JSON: not a recognised refusal
+        return False
+    error = data.get("error") if isinstance(data, dict) else None
+    if not isinstance(error, dict):
+        return False
+    details = error.get("details")
+    code = details.get("error_code") if isinstance(details, dict) else None
+    if code == "oauth_scope_insufficient":
+        return True
+    message = error.get("message")
+    return (error.get("type") == "permission_error" and isinstance(message, str)
+            and "scope requirement" in message)
+
+
+def _anthropic_scope_insufficient(token: str) -> bool:
+    """Whether this token was refused for scope within the re-check window."""
+    import time
+
+    try:
+        data = _read_anthropic_state(_scope_state_path())
+    except Exception:  # noqa: BLE001 - missing/corrupt state fails open
+        return False
+    at = _state_number(data.get(_backoff_key(token))) if isinstance(data, dict) else None
+    if at is None:
+        return False
+    age = time.time() - at
+    return 0 <= age <= _ANTHROPIC_SCOPE_RECHECK_S
+
+
+def _mark_anthropic_scope_insufficient(token: str, *, deadline=None) -> None:
+    import tempfile
+    import time
+
+    deadline = time.monotonic() + .25 if deadline is None else deadline
+    path = _scope_state_path()
+    with _anthropic_state_lock(path + '.lock', deadline) as acquired:
+        if acquired is not True:
+            return
+        tmp = None
+        try:
+            if not _anthropic_state_writable(path):
+                return
+            try:
+                data = _read_anthropic_state(path)
+            except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
+            now = time.time()
+            kept = {}
+            for key, value in data.items():
+                at = _state_number(value)
+                if at is not None and 0 <= now - at <= _ANTHROPIC_SCOPE_RECHECK_S:
+                    kept[str(key)] = at
+            kept[_backoff_key(token)] = now
+            fd, tmp = tempfile.mkstemp(
+                dir=os.path.dirname(path) or ".", prefix=".anthropic_scope.", suffix=".tmp"
+            )
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(kept, fh)
+            os.replace(tmp, path)
+            tmp = None
+        except Exception:  # noqa: BLE001 - failing to persist must not break a read
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+
+
+def _anthropic_reason_details(reason: Optional[str]) -> list[str]:
+    if reason == _ANTHROPIC_SCOPE_REASON:
+        return [_ANTHROPIC_SCOPE_DETAIL]
+    return []
 
 
 def _request_anthropic_usage(
@@ -560,6 +704,8 @@ def _request_anthropic_usage_locked(
     shared = _load_shared_payload(token)
     if shared is not None:
         return shared, None
+    if _anthropic_scope_insufficient(token):
+        return None, _ANTHROPIC_SCOPE_REASON
     if _anthropic_cooling_down(token):
         stale = _load_shared_payload(token, _ANTHROPIC_SHARED_STALE_MAX_S)
         if stale is not None:
@@ -586,10 +732,19 @@ def _request_anthropic_usage_locked(
             return None, "bad-json"
         payload = json.loads(body)
     except urllib.error.HTTPError as exc:
+        if exc.code == 403:
+            try:
+                body = exc.read(_MAX_ERROR_BODY_BYTES) if exc.fp is not None else b""
+            except Exception:  # noqa: BLE001 - unreadable body: plain auth failure
+                body = b""
+            if _is_scope_refusal(body):
+                _mark_anthropic_scope_insufficient(token, deadline=deadline)
+                return None, _ANTHROPIC_SCOPE_REASON
         if exc.code in (401, 403):
             return None, "auth-failed"
         if exc.code == 429:
-            _open_anthropic_cooldown(token, deadline=deadline)
+            _open_anthropic_cooldown(token, deadline=deadline,
+                                     retry_after=_retry_after_seconds(exc.headers))
             stale = _load_shared_payload(token, _ANTHROPIC_SHARED_STALE_MAX_S)
             if stale is not None:
                 return stale, None
@@ -995,7 +1150,8 @@ def _claude_account_results(
             token, timeout=deadline.slice(_ANTHROPIC_TIMEOUT_S))
         if payload is None:
             accounts.append(QuotaAccount(id=entry["id"], label=entry["label"],
-                                         unavailable_reason=reason or "no-data"))
+                                         unavailable_reason=reason or "no-data",
+                                         details=_anthropic_reason_details(reason)))
             continue
         windows, details = _parse_anthropic_usage(payload)
         if not windows and not details:
@@ -1023,7 +1179,8 @@ def _fetch_anthropic_single() -> QuotaResult:
     except Exception:
         return build_unavailable("anthropic", "fetch-error")
     if payload is None:
-        return build_unavailable("anthropic", reason or "no-data")
+        reason = reason or "no-data"
+        return build_unavailable("anthropic", reason, _anthropic_reason_details(reason))
 
     windows, details = _parse_anthropic_usage(payload)
     if not windows and not details:
@@ -1059,7 +1216,8 @@ def _fetch_anthropic_multi(entries: list[dict[str, Any]]) -> QuotaResult:
             else:
                 primary_reason = "no-data"
 
-    result = primary or build_unavailable("anthropic", primary_reason or "no-data")
+    result = primary or build_unavailable(
+        "anthropic", primary_reason or "no-data", _anthropic_reason_details(primary_reason))
     result.accounts = _claude_account_results(
         entries, primary_token=token, deadline=deadline)
     return result

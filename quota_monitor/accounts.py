@@ -40,7 +40,7 @@ _SAFE_SOURCE_RE = re.compile(r"^[A-Za-z0-9_.:@-]{0,64}$")
 
 # Quota-cache `unavailable_reason` -> what the user can do about it.
 SIGNIN_REASONS = {"no-credentials", "not-logged-in", "no-session-cookies", "config-invalid"}
-REAUTH_REASONS = {"auth-failed", "reauth-required", "token-refresh-failed", "http-401"}
+REAUTH_REASONS = {"auth-failed", "reauth-required", "token-refresh-failed", "http-401", "scope-insufficient"}
 OPTIN_REASONS = {"opt-in-disabled"}
 RATE_REASONS = {"rate-limited", "http-429"}
 ANTHROPIC_BACKOFF_FILE = "quota_anthropic_backoff.json"

@@ -3,6 +3,19 @@
 Newest first. Each entry matches an annotated `vX.Y.Z` tag; the tag message is
 the release note.
 
+## Unreleased
+
+- Anthropic: a 429 from the usage endpoint now waits out the response's
+  `Retry-After` (at least 30 minutes, capped at 6 hours) instead of a fixed
+  30 minutes. The endpoint's window is often close to an hour, so the fixed
+  cooldown re-polled while still limited and kept the token rate-limited
+  indefinitely.
+- Anthropic: a `claude setup-token` token (`user:inference` only) gets a 403
+  `oauth_scope_insufficient` from the usage endpoint. It is now reported as
+  `scope-insufficient` with an actionable hint, remembered per token digest and
+  re-checked daily, instead of `auth-failed` followed by endless `http-429`.
+- Agent Monitor: `scope-insufficient` is classified as a re-auth reason.
+
 ## 3.1.0 — 2026-11-06
 
 - Desktop Quota: every saved account and every quota window is visible at
