@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import math
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -351,6 +352,7 @@ def _render_quota(provider_filter: Optional[str]) -> str:
     label_width = min(max(label_width, 6), 20)
 
     blocks: list[str] = []
+    now = time.time()
     for _index, name, rec in rows:
         detail = rec.get("details")
         details = [d.strip() for d in detail if isinstance(d, str) and d.strip()] \
@@ -365,6 +367,15 @@ def _render_quota(provider_filter: Optional[str]) -> str:
             head = f"**{title}** — unavailable ({reason})"
         else:
             head = f"**{title}**"
+        age = _observation_age(rec, now)
+        if age is not None:
+            if age < 60:
+                elapsed = f"{int(age)}s"
+            elif age < 3600:
+                elapsed = f"{int(age // 60)}m"
+            else:
+                elapsed = f"{int(age // 3600)}h"
+            head += f" · as of {elapsed} ago"
         body = [head]
         for window in windows:
             label = str(window.get("label") or "window")
@@ -425,6 +436,23 @@ def _plugin_stamp() -> dict[str, Any]:
     return out
 
 
+def _observation_age(record: dict, now: float) -> Optional[float]:
+    observed = _parse_iso(record.get("observed_at"))
+    return None if observed is None else max(0.0, now - observed.timestamp())
+
+
+def _with_observation_age(record: Any, now: float) -> Any:
+    if not isinstance(record, dict):
+        return record
+    record = dict(record)
+    age = _observation_age(record, now)
+    if age is not None:
+        record["observed_age_s"] = age
+    if isinstance(record.get("accounts"), list):
+        record["accounts"] = [_with_observation_age(account, now) for account in record["accounts"]]
+    return record
+
+
 def _render_quota_json() -> str:
     """Render the full quota cache as JSON for the desktop widget.
 
@@ -435,9 +463,10 @@ def _render_quota_json() -> str:
     cache = read_quota_cache()
     # Ensure consistent shape for widget consumption
     providers = cache.get("providers") or {}
+    now = time.time()
     out = {
         "fetched_at": cache.get("fetched_at"),
-        "providers": providers,
+        "providers": {name: _with_observation_age(record, now) for name, record in providers.items()},
         "age_s": quota_cache_age_seconds(),
         # The user's zone for every human timestamp on the client surfaces;
         # clients must not inherit their own process TZ.

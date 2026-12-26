@@ -165,9 +165,13 @@ const makeUseQuota = new Function(
   mutationConfig.onSuccess(manualScope);
   const manualCall = calls.shift();
 
+  const realNow = Date.now;
+  Date.now = () => 1000;
   api.writeSnapshot(ownerA, { owner: "a" });
+  Date.now = () => 2000;
   api.writeSnapshot(ownerB, { owner: "b" });
-  const snapshots = [api.readSnapshot(ownerA), api.readSnapshot(ownerB)];
+  Date.now = realNow;
+  const snapshots = [api.readSnapshot(ownerA).data, api.readSnapshot(ownerB).data];
 
   focusedOwner = { connectionId: "remote-a", profile: "shared" };
   nextResult = {
@@ -181,7 +185,7 @@ const makeUseQuota = new Function(
     refreshIntervalAtom,
     () => ({ invalidateQueries: (request) => hookInvalidated.push(request.queryKey) }),
     (atom) => atom === refreshIntervalAtom ? 60 : focusedOwner,
-    (options) => options,
+    (options) => ({...options, data: {...options.placeholderData}, isPlaceholderData: true}),
     api.normalizeQuotaScope,
     api.quotaQueryKey,
     api.quotaCli,
@@ -192,6 +196,7 @@ const makeUseQuota = new Function(
   );
   const hookOptions = useQuota();
   focusedOwner = { connectionId: "remote-b", profile: "shared" };
+  const switchedOptions = useQuota();
   const hookData = await hookOptions.queryFn();
   await new Promise((resolve) => setImmediate(resolve));
   const hookCalls = calls.splice(0);
@@ -337,6 +342,8 @@ const makeUseQuota = new Function(
     hookQueryKey: hookOptions.queryKey,
     hookEnabled: hookOptions.enabled,
     hookPlaceholder: hookOptions.placeholderData,
+    switchedPlaceholder: switchedOptions.data,
+    snapshotReceipts: [hookOptions.receivedAt, switchedOptions.receivedAt],
     hookData,
     hookCalls,
     hookInvalidated,
@@ -497,6 +504,8 @@ class WidgetProfileRoutingTests(unittest.TestCase):
         self.assertEqual(expected_key, self.result["hookQueryKey"])
         self.assertTrue(self.result["hookEnabled"])
         self.assertEqual({"owner": "a"}, self.result["hookPlaceholder"])
+        self.assertEqual({"owner": "b"}, self.result["switchedPlaceholder"])
+        self.assertEqual([1000, 2000], self.result["snapshotReceipts"])
         self.assertEqual({"codex": {"windows": []}}, self.result["hookData"]["providers"])
         self.assertEqual(2, len(self.result["hookCalls"]))
         self.assertTrue(

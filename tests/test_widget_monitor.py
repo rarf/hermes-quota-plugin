@@ -414,6 +414,16 @@ class MonitorNotificationTest(unittest.TestCase):
         # Persisted per focused profile, so a reload does not repeat them.
         self.assertIn('monitorNotified:local:work', out['storage'])
 
+    def test_stale_provider_does_not_send_quota_notifications(self):
+        data = quota_payload()
+        for age, expected in ((30, True), (1200, False)):
+            with self.subTest(age=age):
+                data['providers']['anthropic']['observed_age_s'] = age
+                out = run(component='agents', data=data, monitor=snapshot(), runEffects=True)
+                quota_titles = ('Quota at 96%', 'Quota filling up soon', 'Anthropic · work is at 96%')
+                self.assertEqual(any(n['title'].startswith(quota_titles) for n in out['notified']),
+                                 expected)
+
     def test_set_rules_seed_then_fire_on_new_items(self):
         base = snapshot()
         later = json.loads(json.dumps(base))

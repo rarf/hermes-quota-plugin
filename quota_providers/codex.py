@@ -1,12 +1,13 @@
 """Read-only Codex usage for the effective saved Hermes credential pool.
 
-Private grouping keys and tokens live only in this module's local variables.
+Raw grouping keys and tokens live only in this module's local variables.
 Account names come only from explicit, sanitized saved labels, not identities.
 Usage payloads are normalized by the existing parser; exception bodies are omitted.
 """
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import math
 import queue
@@ -161,11 +162,15 @@ def _credentials():
         if isinstance(saved_account, str) and saved_account.strip():
             account = saved_account.strip()  # legacy explicit header wins, not a grouping key
         expired = _is_expired(claims.get("exp")) or _is_expired(row.get("expires_at"))
+        observation_key = (hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+                           if isinstance(identity, tuple) else None)
         if identity not in unique:
-            unique[identity] = (token, account, expired, _explicit_display_label(row, claims), row.get("base_url"), pooled)
+            unique[identity] = (token, account, expired, _explicit_display_label(row, claims),
+                                row.get("base_url"), pooled, observation_key)
         elif unique[identity][2] and not expired:
             # Token freshness must not replace the best-priority display label.
-            unique[identity] = (token, account, expired, unique[identity][3], row.get("base_url"), pooled)
+            unique[identity] = (token, account, expired, unique[identity][3],
+                                row.get("base_url"), pooled, observation_key)
     return list(unique.values())
 
 
@@ -199,7 +204,7 @@ def _usage_url(base_url, pooled):
 def _fetch_account(credential, parse, deadline):
     import httpx
 
-    token, account, expired, _label, base_url, pooled = credential
+    token, account, expired, _label, base_url, pooled, _observation_key = credential
     if expired:
         return build_unavailable("openai-codex", "reauth-required")
     if deadline.expired():
@@ -261,6 +266,8 @@ def fetch_codex_quota(parse):
     def worker(index, credential):
         try:
             result = _fetch_account(credential, parse, deadline)
+            if not result.unavailable_reason and result.observed_at is None:
+                result.observed_at = time.time()
         except Exception:
             result = build_unavailable("openai-codex", "fetch-error")
         completed.put((index, result))
@@ -281,6 +288,7 @@ def fetch_codex_quota(parse):
     for index in range(len(credentials)):
         result = results.get(index, build_unavailable("openai-codex", "timeout"))
         label = credentials[index][3]
+        result._observation_key = credentials[index][6]
         result.label = label or f"Account {index + 1}"
         if len(credentials) > 1:
             # /usage reset acts on the runtime-selected account, not this row.

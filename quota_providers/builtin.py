@@ -23,6 +23,7 @@ import os
 import re
 import stat
 import sys
+import time
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
@@ -372,10 +373,9 @@ def _state_number(value):
 class _ObservedAnthropicPayload(dict):
     """Keep local cache provenance out of the vendor's payload keys."""
 
-    def __init__(self, payload, observed_at, stale):
+    def __init__(self, payload, observed_at):
         super().__init__(payload)
         self.observed_at = observed_at
-        self.stale = stale
 
 
 def _load_shared_payload(token: str, max_age: float = _ANTHROPIC_SHARED_TTL_S) -> Optional[dict[str, Any]]:
@@ -392,7 +392,7 @@ def _load_shared_payload(token: str, max_age: float = _ANTHROPIC_SHARED_TTL_S) -
             return None
         age = time.time() - float(at)
         if math.isfinite(age) and 0 <= age <= max_age:
-            return _ObservedAnthropicPayload(payload, float(at), age > _ANTHROPIC_SHARED_TTL_S)
+            return _ObservedAnthropicPayload(payload, float(at))
     except Exception:  # noqa: BLE001 - missing/corrupt state means no shared payload
         pass
     return None
@@ -668,14 +668,6 @@ def _parse_anthropic_usage(payload: dict[str, Any]) -> tuple[list[QuotaWindow], 
             and not isinstance(monthly, bool)
         ):
             details.append(f"Extra usage: {used:.2f} / {monthly:.2f} {currency}")
-    if (windows or details) and isinstance(payload, _ObservedAnthropicPayload):
-        import time
-        from datetime import datetime, timezone
-
-        observed = datetime.fromtimestamp(payload.observed_at, timezone.utc).isoformat()
-        age = max(0, int(time.time() - payload.observed_at))
-        status = 'stale; 429 cooldown' if payload.stale else 'shared cache'
-        details.insert(0, f'Observed {observed} · {age}s old · {status}')
     return windows, details
 
 
@@ -997,6 +989,7 @@ def _claude_account_results(
             accounts.append(QuotaAccount(id=entry["id"], label=entry["label"],
                                          unavailable_reason=reason or "no-data"))
             continue
+        observed_at = getattr(payload, "observed_at", time.time())
         windows, details = _parse_anthropic_usage(payload)
         if not windows and not details:
             accounts.append(QuotaAccount(id=entry["id"], label=entry["label"],
@@ -1004,7 +997,8 @@ def _claude_account_results(
             continue
         accounts.append(QuotaAccount(id=entry["id"], label=entry["label"],
                                      plan=_claude_subscription_type(str(account_dir)),
-                                     windows=windows, details=details))
+                                     windows=windows, details=details,
+                                     observed_at=observed_at))
     if overflow:
         accounts.append(QuotaAccount(
             id=f"{GENERATED_ACCOUNT_ID_PREFIX}limit",
@@ -1034,6 +1028,7 @@ def _fetch_anthropic_single() -> QuotaResult:
         plan=None,
         unavailable_reason=None,
         details=details,
+        observed_at=getattr(payload, "observed_at", None),
     )
 
 
@@ -1053,9 +1048,11 @@ def _fetch_anthropic_multi(entries: list[dict[str, Any]]) -> QuotaResult:
         if payload is None:
             primary_reason = reason or "no-data"
         else:
+            observed_at = getattr(payload, "observed_at", time.time())
             windows, details = _parse_anthropic_usage(payload)
             if windows or details:
-                primary = QuotaResult(label="anthropic", windows=windows, details=details)
+                primary = QuotaResult(label="anthropic", windows=windows, details=details,
+                                      observed_at=observed_at)
             else:
                 primary_reason = "no-data"
 

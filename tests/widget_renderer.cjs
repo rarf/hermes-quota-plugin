@@ -10,7 +10,10 @@ function renderWidget(options = {}) {
     useValue: a => a.get(), useEffect: () => {}, useMemo: f => f(),
     useRef: v => ({current: v}), useState: v => [typeof v === 'function' ? v() : v, () => {}],
     usePluginI18n: () => (key, ...args) => typeof translations[key] === 'function' ? translations[key](...args) : translations[key] || key,
-    useQuery: () => ({data: options.data, isError: !!options.isError, isPlaceholderData: !!options.isPlaceholderData}),
+    useQuery: () => ({
+      data: options.data, dataUpdatedAt: options.dataUpdatedAt,
+      isError: !!options.isError, isPlaceholderData: !!options.isPlaceholderData,
+    }),
     useQueryClient: () => ({invalidateQueries: () => {}}), useMutation: () => ({}),
     // Keep tooltip labels separate from trigger text/native title. This is a
     // structural test seam, not a simulation of hover (see hover test).

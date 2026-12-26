@@ -75,6 +75,7 @@ class QuotaAccount:
     plan: Optional[str] = None
     unavailable_reason: Optional[str] = None
     details: list[str] = field(default_factory=list)
+    observed_at: Optional[float] = None  # Source observation time in UTC epoch seconds.
 
     def has_data(self) -> bool:
         return (bool(self.windows) or bool(self.details)) and self.unavailable_reason is None
@@ -105,6 +106,8 @@ class QuotaResult:
     accounts: list[Union[QuotaAccount, QuotaResult]] = field(default_factory=list)
     # Explicit label for legacy single-account provider records (Codex).
     account_label: Optional[str] = None
+    observed_at: Optional[float] = None  # Source observation time in UTC epoch seconds.
+    _observation_key: Optional[str] = field(default=None, repr=False)
 
     def has_data(self) -> bool:
         return (
@@ -119,6 +122,7 @@ def build_unavailable(
     label: str,
     reason: str,
     details: Optional[list[str]] = None,
+    observed_at: Optional[float] = None,
 ) -> QuotaResult:
     """Unavailable record; optional details carry per-credential diagnostics."""
     return QuotaResult(
@@ -127,6 +131,7 @@ def build_unavailable(
         plan=None,
         unavailable_reason=reason,
         details=details or [],
+        observed_at=observed_at,
     )
 
 

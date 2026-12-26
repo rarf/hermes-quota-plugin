@@ -81,25 +81,6 @@ class SharedConcurrencyTests(unittest.TestCase):
                 result = b._fetch_anthropic_single()
             self.assertEqual(result.unavailable_reason, 'no-data')
 
-    def test_cli_and_footer_show_stale_observation(self):
-        from test_claude_multi_account import CliRenderTests
-        helper = CliRenderTests()
-        cache = helper._cache()
-        detail = 'Observed 2026-10-13T09:00:00+00:00 · 3500s old · stale; 429 cooldown'
-        cache['providers']['anthropic']['details'] = [detail]
-        footer, cli, _, _ = helper._render(cache)
-        self.assertIn(detail, cli)
-        self.assertIn('stale; 429 cooldown', footer)
-
-    def test_stale_observation_is_visible_in_clean_widget(self):
-        from widget_harness import render, text
-        detail = 'Observed 2026-10-13T09:00:00+00:00 · 3500s old · stale; 429 cooldown'
-        record = {'windows': [{'label': 'Current session', 'used_percent': 91}], 'details': [detail]}
-        for provider_id in ('anthropic', 'anthropic:work'):
-            with self.subTest(provider=provider_id):
-                rendered = text(render(component='row', id=provider_id, provider=record, mode='clean'))
-                self.assertIn(detail, rendered)
-
     def test_shared_fifo_read_is_nonblocking(self):
         import os
         ctx = multiprocessing.get_context('spawn')
@@ -169,21 +150,17 @@ class SharedConcurrencyTests(unittest.TestCase):
             (Path(directory)/provider._ANTHROPIC_SHARED_FILENAME).write_text(json.dumps({key: {'at': at, 'payload': PAYLOAD}}))
             (Path(directory)/'backoff.json').write_text(json.dumps({key: now + 100}))
             with mock.patch.object(provider, '_backoff_state_path', return_value=str(Path(directory)/'backoff.json')), mock.patch.object(provider, '_core_anthropic_token', return_value='synthetic'), mock.patch.object(provider, '_core_anthropic_is_oauth', return_value=True), mock.patch.object(provider, 'urlopen_no_redirect') as op, mock.patch.object(cache, '_cache_path', return_value=str(Path(directory)/'quota_cache.json')), mock.patch.dict(cache.PROVIDER_FETCHERS, {'anthropic': provider._fetch_anthropic_single}, clear=True):
+                for fetch in (provider._fetch_anthropic_single,
+                              lambda: provider._fetch_anthropic_multi([])):
+                    result = fetch()
+                    self.assertEqual(result.observed_at, at)
+                    self.assertFalse(any(line.startswith("Observed ") for line in result.details))
                 refreshed = cache.refresh_quota_cache(budget=1)
                 record = refreshed['providers']['anthropic']
             self.assertEqual(op.call_count, 0)
-            self.assertIn('stale', ' '.join(record['details']))
-            self.assertIn('429 cooldown', ' '.join(record['details']))
-            self.assertIn('3500s old', ' '.join(record['details']))
             self.assertEqual(record['windows'][0]['used_percent'], 91)
             from datetime import datetime, timezone
-            self.assertIn(datetime.fromtimestamp(at, timezone.utc).isoformat(), record['details'][0])
-            from test_claude_multi_account import CliRenderTests
-            from widget_harness import render, text
-            footer, cli, _, _ = CliRenderTests()._render(refreshed)
-            self.assertIn(record['details'][0], footer)
-            self.assertIn(record['details'][0], cli)
-            self.assertIn(record['details'][0], text(render(component='row', id='anthropic', provider=record, mode='clean')))
+            self.assertEqual(record["observed_at"], datetime.fromtimestamp(at, timezone.utc).isoformat())
 
     def test_different_process_tokens_both_survive(self):
         ctx = multiprocessing.get_context('spawn')
