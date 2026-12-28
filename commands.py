@@ -373,6 +373,11 @@ def _render_quota(provider_filter: Optional[str]) -> str:
             if remaining is None:
                 body.append(f"  {label:<{label_width}}  no data{tail}")
             else:
+                forecast = window.get("forecast")
+                if forecast:
+                    daily = forecast["pace_unit"] == "day"
+                    pace = forecast["rate_percent_per_hour"] * (24 if daily else 1)
+                    tail += f" · ≈{forecast['projected_remaining']:.1f}% left at reset ({pace:.1f}%/{'d' if daily else 'h'})"
                 body.append(
                     f"  {label:<{label_width}}  {_bar(remaining)}  {remaining:>3}% left{tail}"
                 )

@@ -94,6 +94,12 @@ _BUCKETS = (
     ("3p-5h", "5h", "Claude/GPT"),
     ("3p-weekly", "week", "Claude/GPT"),
 )
+_BUCKET_WINDOW_SECONDS = {
+    "gemini-5h": 5 * 3600,
+    "gemini-weekly": 7 * 86_400,
+    "3p-5h": 5 * 3600,
+    "3p-weekly": 7 * 86_400,
+}
 
 
 # -- credential ----------------------------------------------------------------
@@ -333,7 +339,7 @@ def _buckets(payload: Any) -> dict[str, dict[str, Any]]:
     return found
 
 
-def _window(bucket: dict[str, Any], label: str) -> Optional[QuotaWindow]:
+def _window(bucket: dict[str, Any], label: str, *, window_seconds: Optional[int] = None) -> Optional[QuotaWindow]:
     """One QuotaWindow, or None when there is nothing honest to show.
 
     A missing fraction with a resetTime means exhausted (see module docstring).
@@ -343,11 +349,11 @@ def _window(bucket: dict[str, Any], label: str) -> Optional[QuotaWindow]:
     reset = reset.strip() if isinstance(reset, str) and reset.strip() else None
     fraction = bucket.get("remainingFraction", bucket.get("remaining_fraction"))
     if isinstance(fraction, bool) or not isinstance(fraction, (int, float)):
-        return QuotaWindow(label=label, used_percent=100.0, reset_at=reset) if reset else None
+        return QuotaWindow(label=label, used_percent=100.0, reset_at=reset, window_seconds=window_seconds) if reset else None
     if not 0.0 <= fraction <= 1.0:
         return None
     return QuotaWindow(label=label, used_percent=round((1.0 - fraction) * 100.0, 2),
-                       reset_at=reset)
+                       reset_at=reset, window_seconds=window_seconds)
 
 
 def _plan(access_token: str, *, timeout: float = _TIMEOUT_S) -> Optional[str]:
@@ -398,7 +404,7 @@ def fetch_antigravity_quota() -> QuotaResult:
 
     found = _buckets(payload)
     windows = [w for w in (
-        _window(found[bucket_id], f"{group} · {label}")
+        _window(found[bucket_id], f"{group} · {label}", window_seconds=_BUCKET_WINDOW_SECONDS.get(bucket_id))
         for bucket_id, label, group in _BUCKETS if bucket_id in found
     ) if w is not None]
     if not windows:

@@ -49,13 +49,20 @@ def quota_rows(items: List[Dict[str, Any]], burn: List[Dict[str, Any]], health: 
             if w.get("used") is None:
                 continue
             b = by_burn.get((item["provider"], w["label"]))
+            # Never join a prior burn with a different used/reset observation.
+            f = w.get("forecast")
+            if (not f or not b or b.get("used") != w["used"] or b.get("reset") != w.get("reset")
+                    or any(b.get(k) != v for k, v in f.items())):
+                b = None
             eta = b.get("eta_full") if b else None
             windows.append({
                 "window": w["label"], "used_pct": round(w["used"]), "left_pct": max(0, round(100 - w["used"])),
                 "resets": when(w.get("reset")),
-                "burn_pct_per_hour": round(b["per_hour"], 1) if b else None,
+                "burn_pct_per_hour": b["per_hour"] if b else None,
+                "projected_remaining": b["projected_remaining"] if b else None,
+                "verdict": b["verdict"] if b else None,
                 "full": when(eta),
-                "fills_before_reset": bool(eta and w.get("reset") and eta < w["reset"]),
+                "fills_before_reset": bool(b and b["fills_before_reset"]),
             })
         if not windows:
             continue

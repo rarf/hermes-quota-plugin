@@ -46,6 +46,11 @@ _USAGE_KEY_LABELS = {
     "limit_month_total": "Monthly total",
     "limit_month_code": "Monthly code",
 }
+_USAGE_KEY_WINDOW_SECONDS = {
+    "limit_5h": 5 * 3600,
+    "limit_month_total": 30 * 86_400,
+    "limit_month_code": 30 * 86_400,
+}
 
 
 def _load_creds() -> tuple[Optional[str], Optional[str]]:
@@ -160,7 +165,16 @@ def _parse_block(block: dict) -> QuotaWindow:
         used_pct = round(100.0 * used / limit, 2)
     if remaining is not None and limit not in (None, 0):
         used_pct = round(100.0 * (1 - remaining / limit), 2)
-    return QuotaWindow(label=str(label), used_percent=used_pct, reset_at=reset)
+    window_seconds: Optional[int] = None
+    if isinstance(window, dict):
+        duration = _as_float(window.get("duration"))
+        unit = str(window.get("timeUnit") or "").upper()
+        if duration and duration > 0:
+            for token, scale in (("SECOND", 1), ("MINUTE", 60), ("HOUR", 3600), ("DAY", 86_400), ("WEEK", 604_800), ("MONTH", 30 * 86_400)):
+                if token in unit:
+                    window_seconds = int(duration * scale)
+                    break
+    return QuotaWindow(label=str(label), used_percent=used_pct, reset_at=reset, window_seconds=window_seconds)
 
 
 def _parse_usage_entry(key: str, entry: dict) -> Optional[QuotaWindow]:
@@ -172,7 +186,8 @@ def _parse_usage_entry(key: str, entry: dict) -> Optional[QuotaWindow]:
         return None
     label = _USAGE_KEY_LABELS.get(key) or key.replace("limit_", "").replace("_", " ").title()
     return QuotaWindow(label=label, used_percent=round(ratio * 100.0, 2),
-                       reset_at=entry.get("reset_time"))
+                       reset_at=entry.get("reset_time"),
+                       window_seconds=_USAGE_KEY_WINDOW_SECONDS.get(key))
 
 
 def _fetch_with(headers: dict, url: str, method: str = "GET", body: Optional[bytes] = None) -> Optional[QuotaResult]:

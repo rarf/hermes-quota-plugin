@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
-import urllib.request
+import errno
+import os
+import stat
 import time
+import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Optional, Union
 
@@ -33,6 +37,8 @@ class QuotaWindow:
     label: str
     used_percent: Optional[float] = None  # provider-reported *used* fraction 0..100
     reset_at: Optional[str] = None  # ISO-8601 UTC timestamp
+    key: Optional[str] = None  # stable history key when a display label can change
+    window_seconds: Optional[int] = None  # provider-reported window duration
 
     def remaining_pct(self) -> Optional[int]:
         if self.used_percent is None:
@@ -75,6 +81,8 @@ class QuotaAccount:
     plan: Optional[str] = None
     unavailable_reason: Optional[str] = None
     details: list[str] = field(default_factory=list)
+    observed_at: Optional[str] = None
+    stale: bool = False
 
     def has_data(self) -> bool:
         return (bool(self.windows) or bool(self.details)) and self.unavailable_reason is None
@@ -105,6 +113,10 @@ class QuotaResult:
     accounts: list[Union[QuotaAccount, QuotaResult]] = field(default_factory=list)
     # Explicit label for legacy single-account provider records (Codex).
     account_label: Optional[str] = None
+    account_id: Optional[str] = None  # opaque, stable identity for quota history
+    observed_at: Optional[str] = None  # ISO-8601 UTC observation time when reused from shared cache
+    stale: bool = False
+    require_account_id: bool = False
 
     def has_data(self) -> bool:
         return (
@@ -184,3 +196,84 @@ class Deadline:
         what is left. Returns 0.0 once spent, which fails fast rather than
         blocking for the full per-request timeout."""
         return min(float(cap), self.remaining())
+
+
+def open_regular_file(path: str, flags: int) -> int:
+    """Open a regular file without following a final symlink (POSIX and Windows)."""
+    try:
+        before = os.lstat(path)
+        if not stat.S_ISREG(before.st_mode):
+            raise OSError("nonregular state file")
+    except FileNotFoundError:
+        before = None
+    fd = os.open(
+        path,
+        flags | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0),
+        0o600,
+    )
+    try:
+        opened = os.fstat(fd)
+        after = os.lstat(path)
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or not stat.S_ISREG(after.st_mode)
+            or (opened.st_dev, opened.st_ino) != (after.st_dev, after.st_ino)
+            or (before is not None and (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino))
+        ):
+            raise OSError("state file changed during open")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+@contextmanager
+def advisory_file_lock(path: str, deadline: float):
+    """Persistent cross-process advisory lock with a monotonic deadline.
+
+    Uses ``fcntl.flock`` on POSIX and ``msvcrt.locking`` on Windows. Never
+    unlinks the lock file (another process may hold it). Yields ``True`` when
+    acquired, ``False`` on contention timeout, or ``None`` when locking is
+    unsupported/unwritable (fail-open).
+    """
+    fd = None
+    acquired = None
+    try:
+        try:
+            import fcntl
+
+            def try_lock(lock_fd: int) -> None:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except ImportError:
+            import msvcrt
+
+            def try_lock(lock_fd: int) -> None:
+                os.lseek(lock_fd, 0, os.SEEK_SET)
+                msvcrt.locking(lock_fd, msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+
+        fd = open_regular_file(path, os.O_CREAT | os.O_RDWR)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("nonregular lock")
+        if os.fstat(fd).st_size == 0:
+            os.write(fd, b"\0")
+        while True:
+            try:
+                try_lock(fd)
+                acquired = True
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    acquired = False
+                    break
+                time.sleep(min(0.02, remaining))
+    except (ImportError, OSError, AttributeError):
+        pass
+    try:
+        yield acquired
+    finally:
+        if fd is not None:
+            os.close(fd)

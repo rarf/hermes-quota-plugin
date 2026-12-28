@@ -25,7 +25,6 @@ import stat
 import sys
 import urllib.error
 import urllib.request
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Optional
 
@@ -35,7 +34,9 @@ from .base import (
     QuotaAccount,
     QuotaResult,
     QuotaWindow,
+    advisory_file_lock,
     build_unavailable,
+    open_regular_file,
     urlopen_no_redirect,
 )
 from .registry import register as _register
@@ -59,6 +60,7 @@ def _snapshot_to_result(snapshot) -> QuotaResult:
                 label=str(getattr(w, "label", "") or "window"),
                 used_percent=float(used) if used is not None else None,
                 reset_at=reset_iso,
+                window_seconds=getattr(w, "window_seconds", None),
             )
         )
     return QuotaResult(
@@ -183,8 +185,10 @@ def parse_anthropic_scoped_limits(payload: Any) -> list[QuotaWindow]:
 
         if kind == "session":
             label = "Current session"
+            window_seconds = 5 * 3600
         elif kind == "weekly_all":
             label = "Current week"
+            window_seconds = 7 * 86_400
         else:
             scope = entry.get("scope") or {}
             model = scope.get("model") if isinstance(scope, dict) else None
@@ -197,6 +201,7 @@ def parse_anthropic_scoped_limits(payload: Any) -> list[QuotaWindow]:
             if not isinstance(name, str) or not name.strip():
                 continue
             label = f"{name.strip()} week"
+            window_seconds = 7 * 86_400
 
         if label in seen:
             continue
@@ -208,6 +213,7 @@ def parse_anthropic_scoped_limits(payload: Any) -> list[QuotaWindow]:
             label=label,
             used_percent=max(0.0, min(100.0, percent)),
             reset_at=reset if isinstance(reset, str) and reset else None,
+            window_seconds=window_seconds,
         ))
     return windows
 
@@ -251,56 +257,6 @@ _ANTHROPIC_SHARED_STALE_MAX_S = 60 * 60
 _ANTHROPIC_SHARED_FILENAME = "quota_anthropic_shared.json"
 
 
-@contextmanager
-def _anthropic_state_lock(path: str, deadline: float):
-    """Persistent advisory lock: never unlink a lock another process may hold.
-
-    Unsupported/unwritable storage preserves the historical fail-open read.
-    Contention times out without issuing a duplicate HTTP request.
-    """
-    import time
-
-    fd = None
-    acquired = None
-    try:
-        try:
-            import fcntl
-            def try_lock():
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except ImportError:
-            import msvcrt
-            def try_lock():
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-
-        fd = _open_anthropic_state(path, os.O_CREAT | os.O_RDWR)
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise OSError('nonregular lock')
-        if os.fstat(fd).st_size == 0:
-            os.write(fd, b'\0')
-        while True:
-            try:
-                try_lock()
-                acquired = True
-                break
-            except OSError as exc:
-                import errno
-                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
-                    raise
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    acquired = False
-                    break
-                time.sleep(min(.02, remaining))
-    except (ImportError, OSError, AttributeError):
-        pass
-    try:
-        yield acquired
-    finally:
-        if fd is not None:
-            os.close(fd)
-
-
 def _shared_payload_path() -> str:
     # Lives beside the backoff state, so whatever relocates that file relocates
     # this one too.
@@ -310,36 +266,11 @@ def _shared_payload_path() -> str:
 _ANTHROPIC_STATE_MAX_BYTES = 1024 * 1024
 
 
-def _open_anthropic_state(path: str, flags: int):
-    """Validate both the path and the opened file, including on Windows."""
-    import stat
-
-    try:
-        before = os.lstat(path)
-        if not stat.S_ISREG(before.st_mode):
-            raise OSError('nonregular shared state')
-    except FileNotFoundError:
-        before = None
-    fd = os.open(path, flags | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOFOLLOW', 0)
-                 | getattr(os, 'O_BINARY', 0), 0o600)
-    try:
-        opened = os.fstat(fd)
-        after = os.lstat(path)
-        if (not stat.S_ISREG(opened.st_mode) or not stat.S_ISREG(after.st_mode)
-                or (opened.st_dev, opened.st_ino) != (after.st_dev, after.st_ino)
-                or (before is not None and (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino))):
-            raise OSError('shared state changed during open')
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
-
-
 def _read_anthropic_state(path: str):
     """Read only a bounded regular file without following a final symlink."""
     import stat
 
-    fd = _open_anthropic_state(path, os.O_RDONLY)
+    fd = open_regular_file(path, os.O_RDONLY)
     with os.fdopen(fd, 'rb') as fh:
         info = os.fstat(fh.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > _ANTHROPIC_STATE_MAX_BYTES:
@@ -402,7 +333,7 @@ def _store_shared_payload(token: str, payload: dict[str, Any], *, deadline=None)
     import time
 
     deadline = time.monotonic() + .25 if deadline is None else deadline
-    with _anthropic_state_lock(_shared_payload_path() + '.lock', deadline) as acquired:
+    with advisory_file_lock(_shared_payload_path() + '.lock', deadline) as acquired:
         if acquired is True:
             _store_shared_payload_locked(token, payload)
 
@@ -513,7 +444,7 @@ def _open_anthropic_cooldown(token: str, *, deadline=None) -> None:
     import time
 
     deadline = time.monotonic() + .25 if deadline is None else deadline
-    with _anthropic_state_lock(_backoff_state_path() + '.lock', deadline) as acquired:
+    with advisory_file_lock(_backoff_state_path() + '.lock', deadline) as acquired:
         if acquired is True:
             _open_anthropic_cooldown_locked(token)
 
@@ -537,7 +468,7 @@ def _request_anthropic_usage(
 
     deadline = time.monotonic() + max(0.0, timeout)
     path = _shared_payload_path() + '.' + _backoff_key(token) + '.lock'
-    with _anthropic_state_lock(path, deadline) as acquired:
+    with advisory_file_lock(path, deadline) as acquired:
         if acquired is False:
             return None, 'timeout'
         remaining = deadline - time.monotonic()
@@ -612,14 +543,22 @@ def _anthropic_usage_payload() -> tuple[Optional[dict[str, Any]], Optional[str]]
     return _request_anthropic_usage(token)
 
 
+def _anthropic_provenance(payload: Any) -> tuple[Optional[str], bool]:
+    if isinstance(payload, _ObservedAnthropicPayload):
+        from datetime import datetime, timezone
+
+        return datetime.fromtimestamp(payload.observed_at, timezone.utc).isoformat(), bool(payload.stale)
+    return None, False
+
+
 def _parse_anthropic_usage(payload: dict[str, Any]) -> tuple[list[QuotaWindow], list[str]]:
     windows: list[QuotaWindow] = []
     seen: set[str] = set()
-    for key, label in (
-        ("five_hour", "Current session"),
-        ("seven_day", "Current week"),
-        ("seven_day_opus", "Opus week"),
-        ("seven_day_sonnet", "Sonnet week"),
+    for key, label, window_seconds in (
+        ("five_hour", "Current session", 5 * 3600),
+        ("seven_day", "Current week", 7 * 86_400),
+        ("seven_day_opus", "Opus week", 7 * 86_400),
+        ("seven_day_sonnet", "Sonnet week", 7 * 86_400),
     ):
         window = payload.get(key)
         if not isinstance(window, dict):
@@ -648,6 +587,7 @@ def _parse_anthropic_usage(payload: dict[str, Any]) -> tuple[list[QuotaWindow], 
             label=label,
             used_percent=max(0.0, min(100.0, used)),
             reset_at=reset if isinstance(reset, str) and reset else None,
+            window_seconds=window_seconds,
         ))
 
     for window in parse_anthropic_scoped_limits(payload):
@@ -1002,9 +942,11 @@ def _claude_account_results(
             accounts.append(QuotaAccount(id=entry["id"], label=entry["label"],
                                          unavailable_reason="no-data"))
             continue
+        observed_at, stale = _anthropic_provenance(payload)
         accounts.append(QuotaAccount(id=entry["id"], label=entry["label"],
                                      plan=_claude_subscription_type(str(account_dir)),
-                                     windows=windows, details=details))
+                                     windows=windows, details=details,
+                                     observed_at=observed_at, stale=stale))
     if overflow:
         accounts.append(QuotaAccount(
             id=f"{GENERATED_ACCOUNT_ID_PREFIX}limit",
@@ -1028,12 +970,15 @@ def _fetch_anthropic_single() -> QuotaResult:
     windows, details = _parse_anthropic_usage(payload)
     if not windows and not details:
         return build_unavailable("anthropic", "no-data")
+    observed_at, stale = _anthropic_provenance(payload)
     return QuotaResult(
         label="anthropic",
         windows=windows,
         plan=None,
         unavailable_reason=None,
         details=details,
+        observed_at=observed_at,
+        stale=stale,
     )
 
 
@@ -1055,7 +1000,14 @@ def _fetch_anthropic_multi(entries: list[dict[str, Any]]) -> QuotaResult:
         else:
             windows, details = _parse_anthropic_usage(payload)
             if windows or details:
-                primary = QuotaResult(label="anthropic", windows=windows, details=details)
+                observed_at, stale = _anthropic_provenance(payload)
+                primary = QuotaResult(
+                    label="anthropic",
+                    windows=windows,
+                    details=details,
+                    observed_at=observed_at,
+                    stale=stale,
+                )
             else:
                 primary_reason = "no-data"
 
@@ -1176,7 +1128,7 @@ def _fetch_nous_portal() -> QuotaResult:
     remaining = _finite_usd(getattr(sub, "credits_remaining", None)) if sub is not None else None
     if monthly is not None and monthly > 0 and remaining is not None and remaining <= monthly:
         used_pct = max(0.0, min(100.0, (monthly - remaining) / monthly * 100.0))
-        windows.append(QuotaWindow(label="Subscription", used_percent=round(used_pct, 2)))
+        windows.append(QuotaWindow(label="Subscription", used_percent=round(used_pct, 2), window_seconds=30 * 86_400))
         details.append(f"${remaining:.2f} of ${monthly:.2f} subscription credits left")
 
     if access is not None:
@@ -1288,7 +1240,15 @@ def _parse_codex_payload(payload: dict) -> QuotaResult:
             # not a crash: this runs after the request try/except has closed.
             return None
 
-    def _window(raw: dict, label: str) -> Optional[QuotaWindow]:
+    def _window_seconds(raw: dict, fallback: Optional[int] = None) -> Optional[int]:
+        seconds = raw.get("limit_window_seconds")
+        if isinstance(seconds, int) and not isinstance(seconds, bool) and seconds > 0:
+            return seconds
+        if isinstance(seconds, float) and math.isfinite(seconds) and seconds > 0:
+            return int(seconds)
+        return fallback
+
+    def _window(raw: dict, label: str, fallback_seconds: Optional[int] = None) -> Optional[QuotaWindow]:
         if not isinstance(raw, dict):
             return None
         used = raw.get("used_percent")
@@ -1304,6 +1264,7 @@ def _parse_codex_payload(payload: dict) -> QuotaResult:
             label=label,
             used_percent=used_percent,
             reset_at=_iso(raw.get("reset_at")),
+            window_seconds=_window_seconds(raw, fallback_seconds),
         )
 
     windows: list[QuotaWindow] = []
@@ -1312,16 +1273,15 @@ def _parse_codex_payload(payload: dict) -> QuotaResult:
     if not isinstance(rate_limit, dict):
         rate_limit = {}
     duration_labels = {18_000: "Session", 604_800: "Weekly"}
-    for key, fallback in (("primary_window", "Session"), ("secondary_window", "Weekly")):
+    for key, fallback, fallback_seconds in (
+        ("primary_window", "Session", 18_000),
+        ("secondary_window", "Weekly", 604_800),
+    ):
         raw_window = rate_limit.get(key)
         raw_window = raw_window if isinstance(raw_window, dict) else {}
-        seconds = raw_window.get("limit_window_seconds")
-        label = fallback
-        if isinstance(seconds, int) and not isinstance(seconds, bool):
-            label = duration_labels.get(seconds, fallback)
-        elif isinstance(seconds, float) and math.isfinite(seconds):
-            label = duration_labels.get(int(seconds), fallback)
-        w = _window(raw_window, label)
+        seconds = _window_seconds(raw_window)
+        label = duration_labels.get(seconds, fallback) if seconds is not None else fallback
+        w = _window(raw_window, label, fallback_seconds)
         if w is not None:
             windows.append(w)
 
@@ -1337,8 +1297,11 @@ def _parse_codex_payload(payload: dict) -> QuotaResult:
         inner = extra.get("rate_limit")
         if not isinstance(inner, dict):
             continue
-        for key, label in (("primary_window", "5h"), ("secondary_window", "Weekly")):
-            w = _window(inner.get(key) or {}, f"{short} · {label}")
+        for key, label, fallback_seconds in (
+            ("primary_window", "5h", 18_000),
+            ("secondary_window", "Weekly", 604_800),
+        ):
+            w = _window(inner.get(key) or {}, f"{short} · {label}", fallback_seconds)
             if w is not None:
                 windows.append(w)
 
@@ -1382,4 +1345,4 @@ def _parse_codex_payload(payload: dict) -> QuotaResult:
     )
 
 
-_register("openai-codex")(_fetch_codex_with_models)
+_register("openai-codex", require_account_id=True)(_fetch_codex_with_models)

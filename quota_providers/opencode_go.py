@@ -292,7 +292,7 @@ def _window_reset(window: dict, now: float) -> Optional[str]:
     return None
 
 
-def _parse_window(window: dict, label: str, now: float) -> Optional[QuotaWindow]:
+def _parse_window(window: dict, label: str, now: float, window_seconds: Optional[int] = None) -> Optional[QuotaWindow]:
     if not isinstance(window, dict):
         return None
     used_percent = _window_percent(window)
@@ -302,6 +302,7 @@ def _parse_window(window: dict, label: str, now: float) -> Optional[QuotaWindow]
         label=label,
         used_percent=round(used_percent, 2),
         reset_at=_window_reset(window, now),
+        window_seconds=window_seconds,
     )
 
 
@@ -348,14 +349,14 @@ def parse_usage_payload(data: Any, now: Optional[float] = None) -> list[QuotaWin
                 monthly = value
 
     windows: list[QuotaWindow] = []
-    parsed_rolling = _parse_window(rolling, "5-hour", moment) if rolling else None
+    parsed_rolling = _parse_window(rolling, "5-hour", moment, 5 * 3600) if rolling else None
     if parsed_rolling is None:
         return []
     windows.append(parsed_rolling)
-    parsed_weekly = _parse_window(weekly, "Weekly", moment) if weekly else None
+    parsed_weekly = _parse_window(weekly, "Weekly", moment, 7 * 86_400) if weekly else None
     if parsed_weekly:
         windows.append(parsed_weekly)
-    parsed_monthly = _parse_window(monthly, "Monthly", moment) if monthly else None
+    parsed_monthly = _parse_window(monthly, "Monthly", moment, 30 * 86_400) if monthly else None
     if parsed_monthly:
         windows.append(parsed_monthly)
     if renews_at and len(windows) < 3:
@@ -567,6 +568,8 @@ def fetch_opencode_go_quota() -> QuotaResult:
                     label=f"{w.label}{suffix}",
                     used_percent=w.used_percent,
                     reset_at=w.reset_at,
+                    key=w.key,
+                    window_seconds=w.window_seconds,
                 )
             )
     if not windows:

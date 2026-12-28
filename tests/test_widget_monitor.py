@@ -59,11 +59,19 @@ def iso(seconds_from_now):
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(NOW + seconds_from_now))
 
 
+def forecast(projected, rate, verdict, *, unit='hour', hours_to_zero=None, safe: float = 3):
+    return {'projected_remaining': projected, 'rate_percent_per_hour': rate,
+            'pace_unit': unit, 'observed_at': iso(-30), 'span_hours': 2,
+            'verdict': verdict, 'safe_rate_per_hour': safe, 'hours_to_zero': hours_to_zero}
+
+
 def quota_payload():
     return {'fetched_at': iso(-30), 'age_s': 30, 'providers': {
         'anthropic': {'account_label': 'work', 'windows': [
-            {'label': 'Current session', 'used_percent': 96, 'reset_at': iso(7200)},
-            {'label': 'Weekly', 'used_percent': 40, 'reset_at': iso(5 * 86400)}]},
+            {'label': 'Current session', 'used_percent': 96, 'reset_at': iso(7200),
+             'forecast': forecast(0, 6, 'exceeds', hours_to_zero=4/6, safe=4/(2+1/120))},
+            {'label': 'Weekly', 'used_percent': 40, 'reset_at': iso(5 * 86400),
+             'forecast': forecast(8, 52/(120+1/120), 'tight', unit='day', safe=60/(120+1/120))}]},
         'anthropic:home': {'account_label': 'home', 'windows': [
             {'label': 'Current session', 'used_percent': 10, 'reset_at': iso(9000)}]},
     }}
@@ -264,13 +272,11 @@ class MonitorViewsTest(unittest.TestCase):
         out = run(component='pane', data=quota_payload(), monitor=snapshot(), history=history,
                   storage={'paneView': 'quota'})
         s = text(out['tree'])
-        self.assertIn('+6.0%/h', s)
-        self.assertRegex(s, r'full in ~(39|40)m')
-        self.assertIn('before reset', s)
-        self.assertIn("won't fill before reset", s)
-        forecasts = [n['props']['data-forecast'] for n in find(out['tree'], lambda n: 'data-forecast' in n.get('props', {}))]
-        self.assertIn('fills', forecasts)
-        self.assertIn('ok', forecasts)
+        self.assertIn('→ 0% (6.0%/h)', s)
+        self.assertIn('→ 8% (10.4%/d)', s)
+        forecasts = find(out['tree'], lambda n: 'data-forecast' in n.get('props', {}))
+        self.assertEqual([n['props']['data-forecast'] for n in forecasts], ['exceeds', 'tight'])
+        self.assertRegex(forecasts[0]['props']['title'], r'full in ~39m')
         self.assertTrue(find(out['tree'], lambda n: n.get('props', {}).get('data-sparkline')))
         self.assertIn('Anthropic · work is at 96% · Anthropic · home has room', s)
         # History is only queried while the Quota view shows it.
@@ -303,7 +309,11 @@ class MonitorViewsTest(unittest.TestCase):
         self.assertEqual(notice[0]['props']['data-monitor-notice'], 'unsupported')
         self.assertIn('update it (./install.sh)', text(out['tree']))
         # The quota view is untouched by an old backend: no tabs-induced errors, no extras.
-        q = run(component='pane', data=quota_payload(), monitor={'unsupported': True}, storage={'paneView': 'quota'})
+        data = quota_payload()
+        for provider in data['providers'].values():
+            for window in provider['windows']:
+                window.pop('forecast', None)  # legacy Quota payload, not just legacy Monitor
+        q = run(component='pane', data=data, monitor={'unsupported': True}, storage={'paneView': 'quota'})
         s = text(q['tree'])
         self.assertIn('Anthropic · work', s)
         self.assertNotIn('%/h', s)

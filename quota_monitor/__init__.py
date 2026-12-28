@@ -87,11 +87,11 @@ def snapshot(record_sample: bool = True) -> Dict[str, Any]:
     root = hermes_root()
     now = time.time()
     _run(errors, timings, "history_record", quotas.record_from_cache)
-    items = _run(errors, timings, "quota_items", quotas.items_from_cache, []) or []
+    items = _run(errors, timings, "quota_items", lambda: quotas.items_from_cache(at=now), []) or []
 
     def _live() -> Dict[str, Any]:
         data = live.live(homes, now, record_sample=record_sample)
-        data["burn"] = quotas.burn(now)
+        data["burn"] = quotas.burn(items=items)
         return data
 
     def _clis() -> Dict[str, Any]:
@@ -129,7 +129,7 @@ def history_payload(days: int = 1) -> Dict[str, Any]:
     now = time.time()
     _run(errors, timings, "history_record", quotas.record_from_cache)
     out = {"days": days,
-           "history": _run(errors, timings, "history", lambda: quotas.history(now - days * 86400, now + 60), []),
+           "history": _run(errors, timings, "history", lambda: quotas.history(now - days * 86400, now), []),
            "burn": _run(errors, timings, "burn", lambda: quotas.burn(now), []),
            "errors": errors}
     return _stamp(out)
@@ -142,8 +142,8 @@ def _routing_inputs() -> Dict[str, Any]:
         quotas.record_from_cache()
     except Exception:
         pass
-    items = quotas.items_from_cache()
-    return {"items": items, "burn": quotas.burn(), "health": _health(homes, items)}
+    items = quotas.items_from_cache(at=time.time())
+    return {"items": items, "burn": quotas.burn(items=items), "health": _health(homes, items)}
 
 
 def recommend_payload(prefer_provider: Optional[str] = None, exclude_providers: Optional[List[str]] = None,

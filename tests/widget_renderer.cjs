@@ -40,8 +40,9 @@ function renderWidget(options = {}) {
   }));
   vm.runInContext('statusbarModeAtom.set(TEST_STATUS_MODE); disabledProvidersAtom.set(TEST_DISABLED);', Object.assign(context, { TEST_STATUS_MODE: options.statusMode || 'all', TEST_DISABLED: options.disabled || [] }));
   context.PROVIDER = options.provider;
+  context.MONITOR = options.monitor;
   context.WIDGET_ID = options.id || 'deepseek';
-  const expression = options.component === 'status' ? 'StatusBar()' : options.component === 'chip' ? 'ProviderChip({pid:WIDGET_ID,provider:PROVIDER})' : options.component === 'row' ? 'ProviderRow({id:WIDGET_ID,provider:PROVIDER})' : options.component === 'worst' ? 'QuotaChipWithBar()' : 'QuotaPane()';
+  const expression = options.component === 'status' ? 'StatusBar()' : options.component === 'chip' ? 'ProviderChip({pid:WIDGET_ID,provider:PROVIDER})' : options.component === 'row' ? 'ProviderRow({id:WIDGET_ID,provider:PROVIDER,monitor:MONITOR})' : options.component === 'worst' ? 'QuotaChipWithBar()' : 'QuotaPane()';
   const tree = vm.runInContext(expression, context);
   if (options.clickLinks) {
     const visit = node => {

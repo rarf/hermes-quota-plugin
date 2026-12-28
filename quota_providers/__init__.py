@@ -14,8 +14,8 @@ the whole cache refresh.
 
 from __future__ import annotations
 
-from .base import AccountBalance, QuotaAccount, QuotaResult, QuotaWindow, build_unavailable, GENERATED_ACCOUNT_ID_PREFIX
-from .registry import PROVIDER_FETCHERS, register, get_fetcher
+from .base import AccountBalance, QuotaAccount, QuotaResult, QuotaWindow, advisory_file_lock, build_unavailable, GENERATED_ACCOUNT_ID_PREFIX
+from .registry import PROVIDER_FETCHERS, register, get_fetcher, requires_account_id
 
 from . import grok  # noqa: F401
 from . import antigravity  # noqa: F401

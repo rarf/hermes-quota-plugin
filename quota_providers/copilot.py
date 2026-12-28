@@ -207,7 +207,7 @@ def parse_usage_payload(data: Any) -> tuple[list[QuotaWindow], Optional[str], li
             continue
         if snapshot.get("unlimited") is True:
             continue  # unlimited meters have no honest percent bar
-        windows.append(QuotaWindow(label=label, used_percent=round(used, 2), reset_at=reset_at))
+        windows.append(QuotaWindow(label=label, used_percent=round(used, 2), reset_at=reset_at, window_seconds=30 * 86_400))
     plan = None
     plan_value = data.get("copilot_plan") or data.get("copilotPlan")
     if isinstance(plan_value, str) and plan_value.strip():

@@ -29,7 +29,7 @@ is not a list of capabilities all enabled in this release.
 | Hermes sessions, messages, usage | Active profile only; SQLite read-only |
 | Active session leases | Active profile runtime registry |
 | Model health and fallback visibility | Local profile configuration and recorded activity/errors |
-| History and forecasts | Existing quota cache plus monitor history; sufficient readings required |
+| History and forecasts | Same forecast as Quota; monitor history supplies the charts |
 | Context guard | Local estimates; `/compress` uses the Desktop composer path |
 | Usage costs | Estimated API-price equivalents, not invoices or billed charges |
 | Month-end spending projection | Unavailable; no projected amount rendered |
@@ -75,9 +75,10 @@ not isolation from other trusted code running as the same OS user.
 
 Quota history comes from existing cache readings. Identical consecutive readings
 are deduplicated, with periodic retention. History is pruned after 35 days and
-rate samples after one hour. Forecasts estimate a trend from recent readings;
-resets, sparse data and changing usage can make them unavailable or inaccurate.
-They are not provider guarantees.
+rate samples after one hour. The forecast comes from the same observation
+and pace calculation as the Quota card, not from the chart database. See
+[Burn-rate forecasts](providers.md#burn-rate-forecasts) for the observation
+and reset rules.
 
 Context uses local usage anchors and model metadata. Transcript-length estimates
 are approximate; unknown model limits stay unknown without a network probe.

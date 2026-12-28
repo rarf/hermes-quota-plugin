@@ -7,6 +7,7 @@ Usage payloads are normalized by the existing parser; exception bodies are omitt
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import math
 import queue
@@ -278,9 +279,14 @@ def fetch_codex_quota(parse):
             break
         results[index] = result
     accounts = []
-    for index in range(len(credentials)):
+    for index, (token, account, _, label, base_url, _) in enumerate(credentials):
         result = results.get(index, build_unavailable("openai-codex", "timeout"))
-        label = credentials[index][3]
+        claims = _claims(token)
+        subject = claims.get("sub")
+        if isinstance(subject, str) and subject and account:
+            # Never persist raw credential material or use display order as an ID.
+            identity = json.dumps([claims.get("iss"), account, subject, base_url], sort_keys=True)
+            result.account_id = "quota-" + hashlib.sha256(identity.encode()).hexdigest()
         result.label = label or f"Account {index + 1}"
         if len(credentials) > 1:
             # /usage reset acts on the runtime-selected account, not this row.

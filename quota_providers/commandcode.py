@@ -272,7 +272,7 @@ def _iso_from_str(value: Any) -> Optional[str]:
 
 
 
-def _rolling_window(block: Any, label: str) -> Optional[QuotaWindow]:
+def _rolling_window(block: Any, label: str, window_seconds: Optional[int] = None) -> Optional[QuotaWindow]:
     if not isinstance(block, dict):
         return None
     used = _number(block.get("used"))
@@ -284,6 +284,7 @@ def _rolling_window(block: Any, label: str) -> Optional[QuotaWindow]:
         label=label,
         used_percent=round(pct, 2),
         reset_at=_iso_from_ms(block.get("resetAt")),
+        window_seconds=window_seconds,
     )
 
 
@@ -359,7 +360,7 @@ def _cycle_window(
     if isinstance(subscription, dict):
         reset_at = _iso_from_str(subscription.get("currentPeriodEnd"))
     return (
-        QuotaWindow(label="Cycle", used_percent=round(used_pct, 2), reset_at=reset_at),
+        QuotaWindow(label="Cycle", used_percent=round(used_pct, 2), reset_at=reset_at, window_seconds=30 * 86_400),
         [f"${remaining:.2f} of ${pool:.2f} cycle credits left"],
     )
 
@@ -508,8 +509,11 @@ def _fetch_card(key: str, deadline: float) -> QuotaResult:
     if limits.get("limited") is False:
         details.append("No usage windows on this plan (pay-as-you-go)")
     else:
-        for block, label in ((limits.get("fiveHour"), "5h"), (limits.get("weekly"), "Weekly")):
-            window = _rolling_window(block, label)
+        for block, label, window_seconds in (
+            (limits.get("fiveHour"), "5h", 5 * 3600),
+            (limits.get("weekly"), "Weekly", 7 * 86_400),
+        ):
+            window = _rolling_window(block, label, window_seconds)
             if window is not None:
                 windows.append(window)
             if isinstance(block, dict) and block.get("exceeded") is True:
