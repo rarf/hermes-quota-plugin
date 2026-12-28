@@ -70,6 +70,7 @@ let routes = [
   { connectionId: "remote-b", profile: "shared", targetProfile: "backend-shared", mode: "remote" },
   { connectionId: "remote-b", profile: "other", targetProfile: "other", mode: "remote" },
 ];
+let rpcMode = "unsupported";
 let nextResult = { code: 0, output: "{}" };
 const host = {
   state: {
@@ -83,10 +84,21 @@ const host = {
       : Promise.resolve(routes);
   },
   requestProfile: async (route, method, params, timeoutMs, options) => {
+    if (method === "plugin.quota.cached") {
+      if (rpcMode === "unsupported") throw Object.assign(new Error("unknown method"), { code: -32601 });
+      calls.push({ route, method, params, timeoutMs });
+      if (rpcMode === "refused") throw Object.assign(new Error("refused"), { code: 4064 });
+      return { providers: { demo: {} }, age_s: 10 };
+    }
     calls.push({ route, method, params, timeoutMs, options });
     return nextResult;
   },
   request: async (method, params) => {
+    if (method === "plugin.quota.cached") {
+      if (rpcMode === "unsupported") throw Object.assign(new Error("unknown method"), { code: -32601 });
+      liveCalls.push({ method, params });
+      return { providers: {}, age_s: null };
+    }
     liveCalls.push({ method, params });
     if (hangLive) {
       return new Promise((resolve, reject) => {
@@ -158,6 +170,18 @@ const makeUseQuota = new Function(
 
   await api.quotaCli(ownerB, ["quota", "status", "--json", "--cached"]);
   const routedCall = calls.shift();
+
+  const cached = ["quota", "status", "--json", "--cached"];
+  rpcMode = "available";
+  const snapshot = await api.quotaCli(ownerB, cached);
+  const rpcCalls = calls.splice(0);
+  await api.quotaCli({ live: true, profile: "default" }, cached);
+  const liveRpcCalls = liveCalls.splice(0);
+  rpcMode = "refused";
+  let refused = false;
+  try { await api.quotaCli(ownerB, cached); } catch (err) { refused = err.code === 4064; }
+  const refusedCalls = calls.splice(0);
+  rpcMode = "unsupported";
 
   const manualRefresh = mutationConfig.mutationFn();
   focusedOwner = { connectionId: "remote-b", profile: "shared" };
@@ -325,6 +349,7 @@ const makeUseQuota = new Function(
   const refreshAfterTimeoutCalls = calls.splice(0);
 
   process.stdout.write(JSON.stringify({
+    snapshot, rpcCalls, liveRpcCalls, refused, refusedCalls,
     ownerA,
     ownerB,
     queryKeys: [api.quotaQueryKey(ownerA), api.quotaQueryKey(ownerB)],
@@ -394,6 +419,20 @@ class WidgetProfileRoutingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.result = _run_routing_probe()
+
+    def test_cached_rpc_uses_selected_backend_without_cli(self) -> None:
+        call, = self.result["rpcCalls"]
+        self.assertEqual("plugin.quota.cached", call["method"])
+        self.assertEqual("remote-b", call["route"]["connectionId"])
+        self.assertEqual({"profile": "backend-shared"}, call["params"])
+        self.assertEqual({"providers": {"demo": {}}, "age_s": 10},
+                         json.loads(self.result["snapshot"]["output"]))
+        self.assertEqual([{"method": "plugin.quota.cached", "params": {"profile": "default"}}],
+                         self.result["liveRpcCalls"])
+
+    def test_cached_rpc_refusal_does_not_launch_cli(self) -> None:
+        self.assertTrue(self.result["refused"])
+        self.assertEqual(["plugin.quota.cached"], [c["method"] for c in self.result["refusedCalls"]])
 
     def test_cli_routes_to_exact_connection_and_profile(self) -> None:
         call = self.result["routedCall"]
