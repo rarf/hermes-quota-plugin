@@ -9,9 +9,12 @@ from .base import QuotaResult, build_unavailable
 
 # Provider id -> fetcher callable.  Order here is display priority.
 PROVIDER_FETCHERS: dict[str, Callable[[], object]] = {}
+# Providers whose top-level records can switch accounts under one key and
+# therefore require an explicit stable account_id for history/forecasts.
+PROVIDERS_REQUIRING_ACCOUNT_ID: set[str] = set()
 
 
-def register(provider_id: str):
+def register(provider_id: str, *, require_account_id: bool = False):
     """Register a fetcher, enforcing the fail-open contract at the seam.
 
     ``add-provider.md``: "Fail-open, never raise. Wrap the whole body; every
@@ -37,9 +40,15 @@ def register(provider_id: str):
                 return build_unavailable(provider_id, "fetch-error")
 
         PROVIDER_FETCHERS[provider_id] = _fail_open
+        if require_account_id:
+            PROVIDERS_REQUIRING_ACCOUNT_ID.add(provider_id)
         return fn
 
     return _wrap
+
+
+def requires_account_id(provider_id: str) -> bool:
+    return provider_id in PROVIDERS_REQUIRING_ACCOUNT_ID
 
 
 def get_fetcher(provider_id: str) -> Optional[Callable[[], object]]:

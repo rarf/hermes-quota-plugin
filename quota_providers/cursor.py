@@ -159,7 +159,14 @@ def _dollars(cents: float) -> str:
 def parse_usage(data: Any) -> tuple[list[QuotaWindow], list[str]]:
     if not isinstance(data, dict):
         return [], []
-    reset = _iso_from_ms(data.get("billingCycleEnd"))
+    start_ms = _num(data.get("billingCycleStart"))
+    end_ms = _num(data.get("billingCycleEnd"))
+    reset = _iso_from_ms(end_ms)
+    cycle_seconds = (
+        int((end_ms - start_ms) / 1000.0)
+        if start_ms is not None and end_ms is not None and end_ms > start_ms
+        else 30 * 86_400
+    )
     windows: list[QuotaWindow] = []
     details: list[str] = []
 
@@ -168,7 +175,7 @@ def parse_usage(data: Any) -> tuple[list[QuotaWindow], list[str]]:
         for key, label in (("totalPercentUsed", "Included"), ("apiPercentUsed", "API")):
             used = _pct(plan.get(key))
             if used is not None:
-                windows.append(QuotaWindow(label=label, used_percent=used, reset_at=reset))
+                windows.append(QuotaWindow(label=label, used_percent=used, reset_at=reset, window_seconds=cycle_seconds))
 
     spend = data.get("spendLimitUsage")
     if isinstance(spend, dict):
@@ -187,6 +194,7 @@ def parse_usage(data: Any) -> tuple[list[QuotaWindow], list[str]]:
                         label="On-demand",
                         used_percent=_pct(used / limit * 100.0),
                         reset_at=reset,
+                        window_seconds=cycle_seconds,
                     )
                 )
                 details.append(f"On-demand: {_dollars(used)} of {_dollars(limit)}")

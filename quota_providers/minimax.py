@@ -271,9 +271,11 @@ def _window_for(prefix: str, entry: dict, label: str) -> Optional[QuotaWindow]:
     used_percent = _remaining_percent(prefix, entry)
     if used_percent is None:
         return None
-    reset_field = "end_time" if prefix == _FIELD_SESSION_PREFIX else "weekly_end_time"
+    is_session = prefix == _FIELD_SESSION_PREFIX
+    reset_field = "end_time" if is_session else "weekly_end_time"
     reset = _parse_reset(entry.get(reset_field))
-    return QuotaWindow(label=label, used_percent=round(used_percent, 2), reset_at=reset)
+    window_seconds = 5 * 3600 if is_session else 7 * 86_400
+    return QuotaWindow(label=label, used_percent=round(used_percent, 2), reset_at=reset, window_seconds=window_seconds)
 
 
 def _key_not_recognized(payload: Any) -> bool:

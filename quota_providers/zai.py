@@ -212,19 +212,25 @@ def parse_quota_payload(data: Any) -> QuotaResult:
             if percent is None:
                 continue
             if unit == _UNIT_SESSION:
-                session = QuotaWindow(label="Session", used_percent=round(percent, 2), reset_at=reset)
+                hours = _as_float(entry.get("number"))
+                session_seconds = int(hours * 3600) if hours is not None and hours > 0 else 5 * 3600
+                session = QuotaWindow(
+                    label="Session", used_percent=round(percent, 2), reset_at=reset, window_seconds=session_seconds
+                )
                 used = _as_float(entry.get("currentValue"))
                 if used is not None and used > 0:
                     details.append(f"Session tokens used: {_format_count(used)}")
             elif unit == _UNIT_WEEKLY:
-                weekly = QuotaWindow(label="Weekly", used_percent=round(percent, 2), reset_at=reset)
+                weekly = QuotaWindow(
+                    label="Weekly", used_percent=round(percent, 2), reset_at=reset, window_seconds=7 * 86_400
+                )
         elif kind == "TIME_LIMIT":
             used = _as_float(entry.get("currentValue"))
             limit = _as_float(entry.get("usage"))
             percent = _used_percent(entry)
             if percent is not None and limit is not None and limit > 0:
                 monthly = QuotaWindow(
-                    label="Monthly web tools", used_percent=round(percent, 2), reset_at=reset
+                    label="Monthly web tools", used_percent=round(percent, 2), reset_at=reset, window_seconds=30 * 86_400
                 )
                 breakdown = [
                     (str(item.get("modelCode") or "").strip(), _as_float(item.get("usage")))

@@ -24,7 +24,7 @@ and never blocks the rest.
 
 ### Burn-rate forecasts
 
-Quota and Agent Monitor use the same readings from `$HERMES_HOME/quota_history.json`.
+Quota and Agent Monitor use the same readings from `$HERMES_HOME/quota_history.jsonl`.
 Refreshes retain up to 30 days or 20,000 readings; cached reads make no provider
 requests and do not write history. The file stores window readings and account
 IDs, not tokens or account display names. `→ N% (pace)` estimates the percentage **left

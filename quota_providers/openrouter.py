@@ -147,11 +147,14 @@ def _key_result(label, secret):
                 text += f"; remaining USD {left:.2f}"
                 if left <= 0:
                     text += " (key cap exhausted; account wallet is separate)"
-                if limit > 0 and 0 <= left <= limit:
-                    windows.append(QuotaWindow(
-                        label=f"{label} quota", used_percent=float((limit - left) / limit * 100),
-                    ))
             reset = data.get("limit_reset")
+            reset_seconds = {"daily": 86_400, "weekly": 7 * 86_400, "monthly": 30 * 86_400}.get(reset) if isinstance(reset, str) else None
+            if left is not None and limit > 0 and 0 <= left <= limit:
+                windows.append(QuotaWindow(
+                    label=f"{label} quota",
+                    used_percent=float((limit - left) / limit * 100),
+                    window_seconds=reset_seconds,
+                ))
             if reset in ("daily", "weekly", "monthly"):
                 text += f"; resets {reset}"
             details.append(text)

@@ -322,13 +322,22 @@ def _windows(included) -> list[QuotaWindow]:
     windows: list[QuotaWindow] = []
 
     percent = _included_spend_percent(included)
-    reset_at = _iso_utc((included.get("period") or {}).get("until")
-                        if isinstance(included.get("period"), dict) else None)
+    period = included.get("period") if isinstance(included.get("period"), dict) else None
+    reset_at = _iso_utc(period.get("until") if period else None)
     if percent is not None:
+        period_seconds = 30 * 86_400
+        start_at = _iso_utc(period.get("from") if period else None)
+        if start_at and reset_at:
+            try:
+                span = int((datetime.datetime.fromisoformat(reset_at) - datetime.datetime.fromisoformat(start_at)).total_seconds())
+                if span > 0:
+                    period_seconds = span
+            except ValueError:
+                pass
         windows.append(QuotaWindow(label="Included credits", used_percent=percent,
-                                   reset_at=reset_at))
+                                   reset_at=reset_at, window_seconds=period_seconds))
 
-    for name, label in (("session", "Session"), ("weekly", "Weekly")):
+    for name, label, window_seconds in (("session", "Session", None), ("weekly", "Weekly", 7 * 86_400)):
         block = included.get(name)
         if not isinstance(block, dict):
             continue
@@ -337,7 +346,7 @@ def _windows(included) -> list[QuotaWindow]:
         if used is None and reset_at is None:
             continue
         windows.append(QuotaWindow(
-            label=label, used_percent=used, reset_at=reset_at))
+            label=label, used_percent=used, reset_at=reset_at, window_seconds=window_seconds))
     return windows
 
 

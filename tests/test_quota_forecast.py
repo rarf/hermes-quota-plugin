@@ -249,7 +249,7 @@ class HistoryIntegration(unittest.TestCase):
     def test_busy_lock_skips_append_instead_of_overwriting(self):
         providers = {"p": {"windows": [win("Today", 20)]}}
         with mock.patch.object(qh, "LOCK_TIMEOUT_S", 0.05), \
-                qh._file_lock(str(self.path) + ".lock", float("inf")) as held:
+                qh.advisory_file_lock(str(self.path) + ".lock", float("inf")) as held:
             self.assertTrue(held)
             self.assertEqual(self.record(providers, 0), 0)
         self.assertFalse(self.path.exists())
@@ -270,8 +270,10 @@ class HistoryIntegration(unittest.TestCase):
     def test_actual_claude_observation_stamp_and_stale_flag(self):
         def record(at, used, stale=False):
             stamp = time_at(at).isoformat()
-            note = f"Observed {stamp} · 5s old · " + ("stale; 429 cooldown" if stale else "shared cache")
-            return {"anthropic": {"details": [note], "windows": [win("Today", used)]}}
+            row = {"observed_at": stamp, "windows": [win("Today", used)]}
+            if stale:
+                row["stale"] = True
+            return {"anthropic": row}
         older = record(-0.5, 10)
         current = record(0, 12)
         self.assertEqual(self.record(older, -0.25), 1)
@@ -279,10 +281,12 @@ class HistoryIntegration(unittest.TestCase):
         self.assertEqual(self.record(current, 0), 1)
         r = self.annotate(current)["anthropic"]
         self.assertEqual(r["windows"][0]["forecast"]["rate_percent_per_hour"], 4)
-        r["details"][0] += " · stale; 429 cooldown"
+        r["stale"] = True
         self.assertEqual(self.record(current, 0), 0)
         self.assertNotIn("forecast", self.annotate(current)["anthropic"]["windows"][0])
-        self.assertEqual(len(r["details"]), 1)
+        # Human-readable details text is never parsed for observation timestamps.
+        details_only = {"details": [f"Observed {time_at(-0.5).isoformat()} · 5s old · shared cache"]}
+        self.assertEqual(qh.observed_at(details_only, NOW), NOW)
 
     def test_nested_accounts_and_singleton_switch_do_not_share_samples(self):
         def account(id, used):
@@ -376,3 +380,141 @@ class HistoryIntegration(unittest.TestCase):
         self.assertEqual(out["p:b"]["windows"][0]["forecast"]["rate_percent_per_hour"], 0)
         # Reusing a formerly annotated payload cannot retain a stale arrow.
         self.assertNotIn("forecast", self.annotate(providers, now=time_at(1))["p:a"]["windows"][0])
+
+    def test_append_only_jsonl_compacts_only_above_watermark(self):
+        import tempfile as tf
+
+        with mock.patch.object(qh, "MAX_ENTRIES", 3), mock.patch.object(qh, "COMPACT_WATERMARK", 5):
+            self.assertEqual(self.record({"p0": {"windows": [win("Today", 10)]}}, -0.4), 1)
+            inode_before = self.path.stat().st_ino
+            with mock.patch.object(tf, "mkstemp", side_effect=AssertionError("unexpected rewrite")):
+                for i in range(1, 5):
+                    self.assertEqual(self.record({f"p{i}": {"windows": [win("Today", 10 + i)]}}, -0.4 + i * 0.05), 1)
+            self.assertEqual(self.path.stat().st_ino, inode_before)
+            self.assertEqual(len(self.path.read_text(encoding="utf-8").splitlines()), 5)
+            # Crossing the watermark triggers atomic compaction down to MAX_ENTRIES.
+            self.assertEqual(self.record({"p5": {"windows": [win("Today", 15)]}}, 0), 1)
+            lines = [json.loads(line) for line in self.path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual([r["provider"] for r in lines], ["p3", "p4", "p5"])
+
+    def test_legacy_json_fallback_and_migration(self):
+        legacy = self.path.with_name(qh.LEGACY_HISTORY_FILENAME)
+        legacy.write_text(json.dumps({"readings": [reading(-0.5, 10, provider="p")]}), encoding="utf-8")
+        # Read-only load_history reads legacy JSON without writing JSONL.
+        rows = qh.load_history()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["provider"], "p")
+        self.assertFalse(self.path.exists())
+        self.assertTrue(legacy.exists())
+        # Next record_readings migrates to JSONL and removes legacy file.
+        self.assertEqual(self.record({"p": {"windows": [win("Today", 20)]}}, 0), 1)
+        self.assertTrue(self.path.exists())
+        self.assertFalse(legacy.exists())
+        out = self.annotate({"p": {"windows": [win("Today", 20)]}})
+        self.assertEqual(out["p"]["windows"][0]["forecast"]["rate_percent_per_hour"], 20)
+
+    def test_malformed_jsonl_line_is_skipped_fail_open(self):
+        valid = json.dumps(reading(-0.5, 10, provider="p"))
+        self.path.write_text(valid + "\n{truncated json\n", encoding="utf-8")
+        self.assertEqual(len(qh.load_history()), 1)
+        self.assertEqual(self.record({"p": {"windows": [win("Today", 20)]}}, 0), 1)
+        out = self.annotate({"p": {"windows": [win("Today", 20)]}})
+        self.assertEqual(out["p"]["windows"][0]["forecast"]["rate_percent_per_hour"], 20)
+
+    def test_require_account_id_contract_for_custom_provider(self):
+        row = {"require_account_id": True, "windows": [win("Session", 20)]}
+        self.assertEqual(self.record({"custom-multi": row}, 0), 0)
+        identified = {**row, "account_id": "acct-1"}
+        self.assertEqual(self.record({"custom-multi": identified}, 0), 1)
+
+    def test_anthropic_provenance_and_provider_window_seconds(self):
+        import importlib
+        import sys
+        import types
+
+        root = Path(__file__).resolve().parent.parent
+        pkg = types.ModuleType("quota_forecast_pkg")
+        pkg.__path__ = [str(root)]
+        with mock.patch.dict(sys.modules, {"quota_forecast_pkg": pkg}):
+            qc = importlib.import_module("quota_forecast_pkg.quota_cache")
+            base = importlib.import_module("quota_forecast_pkg.quota_providers.base")
+            builtin = importlib.import_module("quota_forecast_pkg.quota_providers.builtin")
+            antigravity = importlib.import_module("quota_forecast_pkg.quota_providers.antigravity")
+            commandcode = importlib.import_module("quota_forecast_pkg.quota_providers.commandcode")
+            copilot = importlib.import_module("quota_forecast_pkg.quota_providers.copilot")
+            cursor = importlib.import_module("quota_forecast_pkg.quota_providers.cursor")
+            kimi = importlib.import_module("quota_forecast_pkg.quota_providers.kimi")
+            minimax = importlib.import_module("quota_forecast_pkg.quota_providers.minimax")
+            ollama = importlib.import_module("quota_forecast_pkg.quota_providers.ollama")
+            opencode_go = importlib.import_module("quota_forecast_pkg.quota_providers.opencode_go")
+            zai = importlib.import_module("quota_forecast_pkg.quota_providers.zai")
+
+        observed_ts = datetime(2026, 12, 10, 11, 30, tzinfo=timezone.utc)
+        payload = builtin._ObservedAnthropicPayload(
+            {"five_hour": {"utilization": 25, "resets_at": "2026-12-10T16:00:00Z"},
+             "seven_day": {"utilization": 50, "resets_at": "2026-12-17T00:00:00Z"}},
+            observed_ts.timestamp(),
+            True,
+        )
+        with mock.patch.object(builtin, "_anthropic_usage_payload", return_value=(payload, None)):
+            res = builtin._fetch_anthropic_single()
+        self.assertEqual(res.observed_at, observed_ts.isoformat())
+        self.assertTrue(res.stale)
+        self.assertEqual([(w.label, w.window_seconds) for w in res.windows],
+                         [("Current session", 18_000), ("Current week", 604_800)])
+        rec = qc._result_to_record(res)
+        self.assertEqual(rec["observed_at"], observed_ts.isoformat())
+        self.assertIs(rec["stale"], True)
+        # Nested QuotaAccount preserves observed_at & stale through expansion.
+        expanded = qc._expand_accounts("anthropic", qc._result_to_record(base.QuotaResult(
+            label="anthropic",
+            accounts=[base.QuotaAccount(
+                id="work", label="Work",
+                windows=[base.QuotaWindow("Current session", 10, window_seconds=18_000)],
+                observed_at=observed_ts.isoformat(), stale=True,
+            )],
+        )))
+        self.assertEqual(expanded["anthropic:work"]["observed_at"], observed_ts.isoformat())
+        self.assertIs(expanded["anthropic:work"]["stale"], True)
+
+        # Spot-check structured window_seconds across providers.
+        codex_res = builtin._parse_codex_payload({
+            "rate_limit": {
+                "primary_window": {"used_percent": 10, "limit_window_seconds": 18_000},
+                "secondary_window": {"used_percent": 20, "limit_window_seconds": 604_800},
+            }
+        })
+        self.assertEqual([w.window_seconds for w in codex_res.windows], [18_000, 604_800])
+        cop_wins, _, _ = copilot.parse_usage_payload({
+            "quota_snapshots": {"chat": {"percent_remaining": 80}},
+        })
+        self.assertEqual([w.window_seconds for w in cop_wins], [30 * 86_400])
+        cur_wins, _ = cursor.parse_usage({
+            "billingCycleStart": 1_700_000_000_000,
+            "billingCycleEnd": 1_702_592_000_000,
+            "planUsage": {"totalPercentUsed": 12},
+        })
+        self.assertEqual([w.window_seconds for w in cur_wins], [2_592_000])
+        ag_w = antigravity._window({"remainingFraction": 0.5}, "Gemini · 5h", window_seconds=18_000)
+        self.assertIsNotNone(ag_w)
+        self.assertEqual(ag_w.window_seconds, 18_000)
+        cc_w = commandcode._rolling_window({"used": 1, "cap": 10}, "5h", 18_000)
+        self.assertIsNotNone(cc_w)
+        self.assertEqual(cc_w.window_seconds, 18_000)
+        self.assertEqual(kimi._parse_block({"window": {"duration": 300, "timeUnit": "TIME_UNIT_MINUTE"}, "limit": 100, "used": 10}).window_seconds, 18_000)
+        kimi_m = kimi._parse_usage_entry("limit_month_total", {"used_ratio": 0.2})
+        self.assertIsNotNone(kimi_m)
+        self.assertEqual(kimi_m.window_seconds, 30 * 86_400)
+        mm_s = minimax._window_for(minimax._FIELD_SESSION_PREFIX, {"current_interval_remaining_percent": 90}, "Session")
+        mm_w = minimax._window_for(minimax._FIELD_WEEKLY_PREFIX, {"current_weekly_remaining_percent": 80}, "Weekly")
+        self.assertIsNotNone(mm_s)
+        self.assertIsNotNone(mm_w)
+        self.assertEqual((mm_s.window_seconds, mm_w.window_seconds), (18_000, 604_800))
+        self.assertEqual(ollama._windows({"balance_usd": 2, "allowance_usd": 10, "period": {"from": "2026-09-22T00:00:00Z", "until": "2026-10-22T00:00:00Z"}})[0].window_seconds, 30 * 86_400)
+        self.assertEqual([w.window_seconds for w in opencode_go.parse_usage_payload({"rollingUsage": {"percent": 10}, "weeklyUsage": {"percent": 20}, "monthlyUsage": {"percent": 30}})], [18_000, 604_800, 30 * 86_400])
+        zai_res = zai.parse_quota_payload({"success": True, "data": {"limits": [
+            {"type": "TOKENS_LIMIT", "unit": 3, "number": 5, "percentage": 15},
+            {"type": "TOKENS_LIMIT", "unit": 6, "number": 1, "percentage": 40},
+            {"type": "TIME_LIMIT", "unit": 5, "usage": 100, "currentValue": 10, "percentage": 10},
+        ]}})
+        self.assertEqual([w.window_seconds for w in zai_res.windows], [18_000, 604_800, 30 * 86_400])

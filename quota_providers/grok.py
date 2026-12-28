@@ -314,7 +314,10 @@ def _parse_grok_protobuf(raw: bytes) -> Optional[QuotaResult]:
     if used_percent is not None or reset_epoch is not None:
         windows.append(
             QuotaWindow(
-                label="Weekly Limit", used_percent=used_percent, reset_at=_iso(reset_epoch)
+                label="Weekly Limit",
+                used_percent=used_percent,
+                reset_at=_iso(reset_epoch),
+                window_seconds=7 * 86_400,
             )
         )
 
@@ -352,6 +355,12 @@ def _fetch_grok_rest(cookies: str) -> Optional[QuotaResult]:
     except Exception:
         return None  # fall through to the gRPC probe
 
+    def _window_seconds(block, fallback=None):
+        raw = block.get("windowSizeSeconds") if isinstance(block, dict) else None
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+            return int(raw)
+        return fallback
+
     windows: list[QuotaWindow] = []
     remaining = data.get("remainingQueries")
     total = data.get("totalQueries")
@@ -360,7 +369,12 @@ def _fetch_grok_rest(cookies: str) -> Optional[QuotaResult]:
         # No reset instant is reported: windowSizeSeconds is the LENGTH of a
         # rolling window, not an anchor, so any timestamp derived from it would
         # be invented (the panel's real reset comes from the gRPC path).
-        windows.append(QuotaWindow(label="2h", used_percent=used_pct, reset_at=None))
+        windows.append(QuotaWindow(
+            label="2h",
+            used_percent=used_pct,
+            reset_at=None,
+            window_seconds=_window_seconds(data, 2 * 3600),
+        ))
 
     def _eff(block, label):
         if not isinstance(block, dict):
@@ -371,6 +385,7 @@ def _fetch_grok_rest(cookies: str) -> Optional[QuotaResult]:
                 QuotaWindow(
                     label=label,
                     used_percent=round(100.0 * (1.0 - float(rem) / float(tot)), 2),
+                    window_seconds=_window_seconds(block),
                 )
             )
 

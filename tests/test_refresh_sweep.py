@@ -151,7 +151,8 @@ class _SweepTest(unittest.TestCase):
         self.assertNotIn("forecast", raw)
         path = Path(self._tmp.name) / quota_history.HISTORY_FILENAME
         saved = path.read_bytes()
-        self.assertEqual(len(json.loads(saved)["readings"]), 2)
+        lines = [json.loads(line) for line in saved.decode("utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(lines), 2)
         with mock.patch.object(quota_history, "record_readings", side_effect=AssertionError("cached write")) as record:
             window = qc.read_quota_cache()["providers"]["fixture"]["windows"][0]
             self.assertEqual(window["forecast"]["rate_percent_per_hour"], 10)

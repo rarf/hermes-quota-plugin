@@ -196,21 +196,35 @@ def _result_to_record(res: QuotaResult) -> dict[str, Any]:
         record["account_label"] = res.account_label
     if res.account_id:
         record["account_id"] = res.account_id
+    if res.observed_at:
+        record["observed_at"] = res.observed_at
+    if res.stale:
+        record["stale"] = True
+    if res.require_account_id:
+        record["require_account_id"] = True
     if res.accounts:
-        record["accounts"] = [
-            ({
-                "id": account.id,
-                "label": account.label,
-                "plan": account.plan,
-                "unavailable_reason": account.unavailable_reason,
-                "details": list(account.details or []),
-                "windows": [
-                    _window_to_record(w)
-                    for w in account.windows
-                ],
-            } if isinstance(account, QuotaAccount) else _result_to_record(account))
-            for account in res.accounts
-        ]
+        accounts_out = []
+        for account in res.accounts:
+            if isinstance(account, QuotaAccount):
+                acct_rec: dict[str, Any] = {
+                    "id": account.id,
+                    "label": account.label,
+                    "plan": account.plan,
+                    "unavailable_reason": account.unavailable_reason,
+                    "details": list(account.details or []),
+                    "windows": [
+                        _window_to_record(w)
+                        for w in account.windows
+                    ],
+                }
+                if account.observed_at:
+                    acct_rec["observed_at"] = account.observed_at
+                if account.stale:
+                    acct_rec["stale"] = True
+                accounts_out.append(acct_rec)
+            else:
+                accounts_out.append(_result_to_record(account))
+        record["accounts"] = accounts_out
     return record
 
 
@@ -273,7 +287,7 @@ def _expand_accounts(provider_id: str, record: Any) -> dict[str, Any]:
         reason = account.get("unavailable_reason")
         details = account.get("details")
         windows = account.get("windows")
-        rows[key] = {
+        row: dict[str, Any] = {
             "label": f"{base_label} · {account_label}" if account_label else base_label,
             "provider": provider_id,
             "account_id": account_id.strip() if isinstance(account_id, str) and account_id.strip() else None,
@@ -285,6 +299,11 @@ def _expand_accounts(provider_id: str, record: Any) -> dict[str, Any]:
             "account_balances": [],
             "api_calls_available": None,
         }
+        if isinstance(account.get("observed_at"), str) and account["observed_at"]:
+            row["observed_at"] = account["observed_at"]
+        if account.get("stale"):
+            row["stale"] = True
+        rows[key] = row
     return rows
 
 

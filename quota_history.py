@@ -15,17 +15,19 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 if __package__:
-    from .quota_providers.base import GENERATED_ACCOUNT_ID_PREFIX
-    from .quota_providers.builtin import _anthropic_state_lock as _file_lock
+    from .quota_providers.base import GENERATED_ACCOUNT_ID_PREFIX, advisory_file_lock
+    from .quota_providers.registry import requires_account_id
 else:
-    from quota_providers.base import GENERATED_ACCOUNT_ID_PREFIX
-    from quota_providers.builtin import _anthropic_state_lock as _file_lock
+    from quota_providers.base import GENERATED_ACCOUNT_ID_PREFIX, advisory_file_lock
+    from quota_providers.registry import requires_account_id
 
 logger = logging.getLogger(__name__)
 
-HISTORY_FILENAME = "quota_history.json"
+HISTORY_FILENAME = "quota_history.jsonl"
+LEGACY_HISTORY_FILENAME = "quota_history.json"
 MAX_AGE = timedelta(days=30)
 MAX_ENTRIES = 20_000
+COMPACT_WATERMARK = 25_000
 # Two readings five minutes apart prove only that the clock works; the rate
 # they imply is dominated by scheduling noise (a burst of sweeps can look like a
 # 10%/hour burn). Half an hour is the shortest span worth calling a trend.
@@ -68,28 +70,74 @@ def _iso(dt: datetime) -> str:
 _MEMO: dict[str, tuple[tuple[Any, ...], list[dict[str, Any]]]] = {}
 
 
+def _legacy_history_path(path: str) -> Optional[str]:
+    if os.path.basename(path) == HISTORY_FILENAME:
+        return os.path.join(os.path.dirname(path), LEGACY_HISTORY_FILENAME)
+    return None
+
+
+def _parse_history_file(path: str) -> tuple[list[dict[str, Any]], bool]:
+    """Read JSONL readings (or legacy JSON {readings: [...]}) fail-open."""
+    with open(path, "r", encoding="utf-8") as fh:
+        raw = fh.read()
+    rows: list[dict[str, Any]] = []
+    is_legacy = False
+    bad_lines = False
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            bad_lines = True
+            continue
+        if isinstance(item, dict):
+            if isinstance(item.get("readings"), list) and "ts" not in item:
+                rows.extend(r for r in item["readings"] if isinstance(r, dict))
+                is_legacy = True
+            else:
+                rows.append(item)
+    if not rows and bad_lines:
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return [], False
+        if isinstance(data, dict) and isinstance(data.get("readings"), list):
+            return [r for r in data["readings"] if isinstance(r, dict)], True
+    return rows, is_legacy
+
+
+def _resolve_readable_history(path: str) -> tuple[Optional[str], Optional[tuple[Any, ...]]]:
+    for candidate in (path, _legacy_history_path(path)):
+        if not candidate:
+            continue
+        try:
+            st = os.stat(candidate)
+            return candidate, (candidate, st.st_mtime_ns, st.st_size)
+        except OSError:
+            continue
+    return None, None
+
+
 def load_history() -> list[dict[str, Any]]:
     """Read the stored readings; unreadable history is empty, never an error.
 
-    Memoized on (mtime_ns, size) so the footer's frequent reads never re-parse
-    the file, while a fresh sweep's append is picked up immediately.
+    Memoized on (path, mtime_ns, size) so the footer's frequent reads never
+    re-parse the file, while a fresh sweep's append is picked up immediately.
+    Falls back read-only to legacy quota_history.json until the next write.
     """
     path = _history_path()
-    try:
-        stat = os.stat(path)
-        key: tuple[Any, ...] = (stat.st_mtime_ns, stat.st_size)
-    except OSError:
+    target, key = _resolve_readable_history(path)
+    if target is None or key is None:
         return []
     cached = _MEMO.get(path)
     if cached is not None and cached[0] == key:
         return cached[1]
     try:
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
+        result, _is_legacy = _parse_history_file(target)
     except (FileNotFoundError, ValueError, UnicodeError, OSError):
         return []
-    rows = data.get("readings") if isinstance(data, dict) else None
-    result = [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
     _MEMO[path] = (key, result)
     return result
 
@@ -122,9 +170,10 @@ def quota_records(providers):
         key = str(key)
         account_id = _account_id(record)
         ambiguous = ambiguous_provider_key(key) or _ambiguous_account(record.get("account_id") or record.get("id"))
+        needs_account_id = bool(record.get("require_account_id")) or requires_account_id(key)
         if ambiguous:
             account_id = None
-        elif account_id is None and key != "openai-codex":
+        elif account_id is None and not needs_account_id:
             account_id = ""  # Existing provider/sibling key is the identity.
         stamp = record.get("fetched_at")
         yield key, record, account_id, None
@@ -141,13 +190,9 @@ def observed_at(record, fallback):
     """Use the observation's own time, not the timestamp of a later sweep."""
     if record.get("unavailable_reason") or record.get("stale"):
         return None
-    # Claude's shared-payload provenance is already carried in this local
-    # diagnostic line by the collector, including for previously cached rows.
-    for detail in record.get("details") or []:
-        if isinstance(detail, str) and detail.startswith("Observed ") and " · " in detail:
-            if " · stale;" in detail:
-                return None
-            return _parse_ts(detail.removeprefix("Observed ").split(" · ", 1)[0])
+    stamp = record.get("observed_at")
+    if stamp is not None:
+        return _parse_ts(stamp)
     stamp = record.get("fetched_at")
     return _parse_ts(stamp) if stamp is not None else fallback
 
@@ -215,26 +260,61 @@ def record_readings(providers: dict[str, Any], fetched_at: Optional[str] = None)
                 _used(row.get("used_percent")))
 
     path = _history_path()
+    legacy_path = _legacy_history_path(path)
     try:
-        with _LOCK, _file_lock(path + ".lock", time.monotonic() + LOCK_TIMEOUT_S) as acquired:
+        with _LOCK, advisory_file_lock(path + ".lock", time.monotonic() + LOCK_TIMEOUT_S) as acquired:
             if acquired is False:
                 logger.debug("quota_history ▸ lock busy, skipping append")
                 return 0
-            rows = [r for r in load_history() if (ts := _parse_ts(r.get("ts")))
-                    and timedelta(0) <= now - ts <= MAX_AGE]
-            existing = {reading_key(row) for row in rows}
-            added = [row for row in pending if reading_key(row) not in existing]
+            migrated_from_legacy = False
+            is_legacy = False
+            raw_rows: list[dict[str, Any]] = []
+            if os.path.exists(path):
+                try:
+                    raw_rows, is_legacy = _parse_history_file(path)
+                except (OSError, UnicodeError):
+                    raw_rows = []
+            elif legacy_path and os.path.exists(legacy_path):
+                migrated_from_legacy = True
+                try:
+                    raw_rows, _ = _parse_history_file(legacy_path)
+                except (OSError, UnicodeError):
+                    raw_rows = []
+            valid_rows = [
+                r for r in raw_rows
+                if (ts := _parse_ts(r.get("ts"))) and timedelta(0) <= now - ts <= MAX_AGE
+            ]
+            seen = {reading_key(row) for row in valid_rows}
+            added = []
+            for row in pending:
+                rk = reading_key(row)
+                if rk not in seen:
+                    seen.add(rk)
+                    added.append(row)
             if not added:
                 return 0
-            rows = sorted(rows + added, key=lambda row: _parse_ts(row["ts"]) or now)[-MAX_ENTRIES:]
-            fd, tmp = tempfile.mkstemp(prefix=".quota-history-", dir=os.path.dirname(path))
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    json.dump({"readings": rows}, fh)
-                os.replace(tmp, path)
-            finally:
-                if os.path.exists(tmp):
-                    os.unlink(tmp)
+            if migrated_from_legacy or is_legacy or len(raw_rows) + len(added) > COMPACT_WATERMARK:
+                compacted = sorted(
+                    valid_rows + added, key=lambda row: _parse_ts(row["ts"]) or now
+                )[-MAX_ENTRIES:]
+                fd, tmp = tempfile.mkstemp(prefix=".quota-history-", dir=os.path.dirname(path) or ".")
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        for row in compacted:
+                            fh.write(json.dumps(row, separators=(",", ":")) + "\n")
+                    os.replace(tmp, path)
+                finally:
+                    if os.path.exists(tmp):
+                        os.unlink(tmp)
+                if migrated_from_legacy and legacy_path:
+                    try:
+                        os.unlink(legacy_path)
+                    except OSError:
+                        pass
+            else:
+                with open(path, "a", encoding="utf-8") as fh:
+                    for row in added:
+                        fh.write(json.dumps(row, separators=(",", ":")) + "\n")
             _MEMO.pop(path, None)
     except OSError:
         logger.debug("quota_history ▸ write failed", exc_info=True)
@@ -244,7 +324,7 @@ def record_readings(providers: dict[str, Any], fetched_at: Optional[str] = None)
 
 def _long_window(window, reset, now, earliest_epoch_ts=None):
     seconds = window.get("window_seconds")
-    if isinstance(seconds, (int, float)) and 0 < seconds < math.inf:
+    if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) and 0 < seconds < math.inf:
         return seconds > LONG_WINDOW_HOURS * 3600
     label = _COUNTER_SUFFIX.sub("", _label(window)).lower().split(" · ")[-1]
     if re.search(r"\b(week(?:ly)?|month(?:ly)?|cycle)\b", label):
@@ -262,7 +342,7 @@ def forecast_window(window: dict[str, Any], history: list[dict[str, Any]],
     used = _used(window.get("used_percent"))
     reset = _parse_ts(window.get("reset_at"))
     if (used is None or reset is None or reset <= now or account_id is None
-            or (provider_id == "openai-codex" and not account_id)
+            or (requires_account_id(provider_id) and not account_id)
             or ambiguous_provider_key(provider_id) or _ambiguous_account(account_id)):
         return None
     key = (provider_id, account_id, canonical_window_label(window))
