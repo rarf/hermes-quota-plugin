@@ -246,6 +246,27 @@ class HistoryIntegration(unittest.TestCase):
         self.assertEqual(self.record(record, 0), 0)
         self.assertEqual([(r["provider"], r["ts"]) for r in qh.load_history()], [("other-provider", stamp)])
 
+    def test_busy_lock_skips_append_instead_of_overwriting(self):
+        providers = {"p": {"windows": [win("Today", 20)]}}
+        with mock.patch.object(qh, "LOCK_TIMEOUT_S", 0.05), \
+                qh._file_lock(str(self.path) + ".lock", float("inf")) as held:
+            self.assertTrue(held)
+            self.assertEqual(self.record(providers, 0), 0)
+        self.assertFalse(self.path.exists())
+        self.assertEqual(self.record(providers, 0), 1)
+
+    def test_concurrent_processes_keep_every_append(self):
+        import multiprocessing
+        ctx = multiprocessing.get_context("fork")
+        procs = [ctx.Process(target=self.record, args=({f"p{i}": {"windows": [win("Today", i)]}}, 0))
+                 for i in range(8)]
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join(10)
+        qh._MEMO.clear()
+        self.assertEqual(sorted(r["provider"] for r in qh.load_history()), [f"p{i}" for i in range(8)])
+
     def test_actual_claude_observation_stamp_and_stale_flag(self):
         def record(at, used, stale=False):
             stamp = time_at(at).isoformat()

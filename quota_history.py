@@ -9,14 +9,17 @@ import os
 import re
 import tempfile
 import threading
+import time
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 if __package__:
     from .quota_providers.base import GENERATED_ACCOUNT_ID_PREFIX
+    from .quota_providers.builtin import _anthropic_state_lock as _file_lock
 else:
     from quota_providers.base import GENERATED_ACCOUNT_ID_PREFIX
+    from quota_providers.builtin import _anthropic_state_lock as _file_lock
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +36,9 @@ RESET_TOLERANCE = timedelta(minutes=2)
 JITTER_TOLERANCE_PP = 2.0
 LONG_WINDOW_HOURS = 36
 LONG_EPOCH_HOURS = 48
+# Gateway, Desktop and cron sweeps share one file; a sweep that cannot get the
+# lock in time skips its append rather than overwrite another's.
+LOCK_TIMEOUT_S = 2.0
 
 _COUNTER_SUFFIX = re.compile(r"\s*·\s*\d+(?:\.\d+)?\s*/\s*\d+(?:\.\d+)?\s+left$", re.IGNORECASE)
 _ACCOUNT_COLLISION_SUFFIX = re.compile(r"#[0-9]+$")
@@ -210,7 +216,10 @@ def record_readings(providers: dict[str, Any], fetched_at: Optional[str] = None)
 
     path = _history_path()
     try:
-        with _LOCK:
+        with _LOCK, _file_lock(path + ".lock", time.monotonic() + LOCK_TIMEOUT_S) as acquired:
+            if acquired is False:
+                logger.debug("quota_history ▸ lock busy, skipping append")
+                return 0
             rows = [r for r in load_history() if (ts := _parse_ts(r.get("ts")))
                     and timedelta(0) <= now - ts <= MAX_AGE]
             existing = {reading_key(row) for row in rows}
