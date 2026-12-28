@@ -633,13 +633,45 @@ function remainingPct(w) {
 	return Math.max(0, Math.min(100, Math.round(100 - n)));
 }
 
+// Gateway clock tracking: forecasts carry gateway-clock `observed_at` timestamps,
+// while remote desktops can lag or lead the gateway. Calibrate per connection
+// from live `fetched_at + age_s` responses (never from localStorage snapshots,
+// whose `age_s` is frozen at save time), and keep a small future-skew tolerance
+// for IPC latency and minor jitter.
+const FORECAST_FUTURE_SKEW_MS = 60_000;
+const _gatewayClockOffsetByConn = new Map();
+let _activeGatewayConn = "live";
+
+function gatewayConnKey(scope) {
+	if (!scope || scope.live) return "live";
+	return scope.connectionId || "live";
+}
+
+function noteActiveGateway(scope) {
+	_activeGatewayConn = gatewayConnKey(scope);
+}
+
+function noteGatewayClock(scope, data, receivedMs = Date.now()) {
+	if (!data || typeof data !== "object") return;
+	const fetchedMs = Date.parse(data.fetched_at);
+	const ageS = Number(data.age_s);
+	if (!Number.isFinite(fetchedMs) || !Number.isFinite(ageS)) return;
+	_gatewayClockOffsetByConn.set(gatewayConnKey(scope), fetchedMs + ageS * 1000 - receivedMs);
+}
+
+function gatewayNowMs(nowMs = Date.now(), scope = null) {
+	const key = scope ? gatewayConnKey(scope) : _activeGatewayConn;
+	const offset = _gatewayClockOffsetByConn.get(key);
+	return Number.isFinite(offset) ? nowMs + offset : nowMs;
+}
+
 // A forecast is tied to the last observed value and expires with that reading.
 // Do not reconstruct a forecast from a legacy monitor payload or minute rate.
-function windowForecast(w, nowMs = Date.now()) {
+function windowForecast(w, nowMs = gatewayNowMs()) {
 	const f = w?.forecast;
 	const at = Date.parse(f?.observed_at);
 	const reset = Date.parse(w?.reset_at);
-	if (!Number.isFinite(at) || !Number.isFinite(reset) || reset <= nowMs || at > nowMs || nowMs - at > 30 * 60_000) return null;
+	if (!Number.isFinite(at) || !Number.isFinite(reset) || reset <= nowMs || at - nowMs > FORECAST_FUTURE_SKEW_MS || nowMs - at > 30 * 60_000) return null;
 	if (!Number.isFinite(f.projected_remaining) || !Number.isFinite(f.rate_percent_per_hour)) return null;
 	if (!["fits", "tight", "exceeds"].includes(f.verdict)) return null;
 	return f;
@@ -662,7 +694,7 @@ function forecastFill(f, nowMs) {
 	return Math.max(0, (Date.parse(f.observed_at) - nowMs) / 1000 + f.hours_to_zero * 3600);
 }
 
-function ForecastMarker({ w, nowMs = Date.now() }) {
+function ForecastMarker({ w, nowMs = gatewayNowMs() }) {
 	const f = windowForecast(w, nowMs);
 	if (!f) return null;
 	const tone = f.verdict === "fits" ? "good" : f.verdict === "tight" ? "warn" : "bad";
@@ -1376,6 +1408,7 @@ function useQuota() {
 	const intervalSec = useValue(refreshIntervalAtom);
 	const owner = useValue(host.state.focusedSessionOwner);
 	const scope = normalizeQuotaScope(owner);
+	noteActiveGateway(scope);
 	const queryKey = quotaQueryKey(scope);
 	const intervalMs = Math.max(5, intervalSec) * 1000;
 	return useQuery({
@@ -1399,7 +1432,10 @@ function useQuota() {
 				// reload afterwards painted nothing. The refresh below still
 				// fires, so a transient gateway diagnostic self-heals.
 			}
-			if (data) writeSnapshot(scope, data);
+			if (data) {
+				noteGatewayClock(scope, data);
+				writeSnapshot(scope, data);
+			}
 			// Missing age (no cache yet on this gateway) counts as stale.
 			const rawAge = data ? data.age_s : null;
 			// `>=`, not `>`: a payload exactly one interval old is already due.
@@ -3559,7 +3595,7 @@ function runMonitorNotifier(scope, providers, snapshot) {
 			},
 		},
 		prev,
-		Date.now() / 1000,
+		gatewayNowMs(Date.now(), scope) / 1000,
 	);
 	try {
 		CTX.storage.set(storageKey, JSON.stringify(state));
@@ -4748,7 +4784,7 @@ function chipAlertAria(alert) {
 function useQuotaChipAlerts() {
 	const on = useValue(quotaAlertsAtom);
 	const mon = useMonitor();
-	const nowMs = useNow(30_000);
+	const nowMs = gatewayNowMs(useNow(30_000));
 	return (_pid, provider) => (on ? quotaChipAlert(provider, Boolean(mon.snapshot), nowMs / 1000) : null);
 }
 
@@ -5453,7 +5489,7 @@ function QuotaCard({ close }) {
 	// Formatters follow the payload's configured timezone.
 	noteDataTimeZone(data);
 	const forecastOn = useValue(quotaForecastAtom);
-	const nowMs = useNow(30_000);
+	const nowMs = gatewayNowMs(useNow(30_000));
 	// Same visibility rule as the status bar: a failed saved account keeps its
 	// slot (with its reason) so every account is reachable here without any
 	// selection; only never-configured rows stay hidden.

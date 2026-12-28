@@ -57,7 +57,7 @@ test("weekly marker uses the same secant in per-day units, even near reset", () 
   assert.equal(m.children, "→ 20% (3.0%/d)");
 });
 
-test("a stale, future, resetless, expired or legacy forecast cannot render", () => {
+test("a stale, far-future, resetless, expired or legacy forecast cannot render", () => {
   const f = { ...observation, projected_remaining: 20, verdict: "fits" };
   const tree = render([
     windowWith({ ...f, observed_at: at(-0.51) }), windowWith({ ...f, observed_at: at(1) }),
@@ -65,6 +65,60 @@ test("a stale, future, resetless, expired or legacy forecast cannot render", () 
     windowWith({ projected_percent: 80, local_rate_percent_per_hour: 1, verdict: "fits" }),
   ]);
   assert.deepEqual(markers(tree), []);
+});
+
+test("small future skew within tolerance still renders", () => {
+  const f = { ...observation, observed_at: new Date(now + 30_000).toISOString(), projected_remaining: 20, verdict: "fits" };
+  const [m] = markers(render([windowWith(f)]));
+  assert.equal(m.children, "→ 20% (2.0%/h)");
+});
+
+test("gateway clock calibration keeps remote forecasts visible when desktop clock lags", () => {
+  const fs = require("node:fs");
+  const vm = require("node:vm");
+  const path = require("node:path");
+  const source = fs.readFileSync(path.join(__dirname, "../desktop/plugin.js"), "utf8")
+    .replace(/^import[\s\S]*?from ["'][^"']+["'];/gm, "")
+    .replace("export default {", "const plugin = {");
+  const atom = (v) => ({ get: () => v, set: (x) => { v = x; } });
+  const ctx = { atom, Date, Intl, Map, Number, Math, JSON, console, setTimeout, clearTimeout };
+  vm.createContext(ctx);
+  vm.runInContext(source, ctx);
+
+  const clientNow = Date.parse("2026-12-28T23:40:00.000Z");
+  const gatewayNow = clientNow + 5 * 60_000; // desktop lags gateway by 5 minutes
+  const remote = { connectionId: "vps-1", profile: "default" };
+  const local = { connectionId: "local", profile: "default" };
+
+  ctx.noteActiveGateway(remote);
+  ctx.noteGatewayClock(remote, {
+    fetched_at: new Date(gatewayNow - 10_000).toISOString(),
+    age_s: 10,
+  }, clientNow);
+
+  const w = {
+    label: "Session",
+    used_percent: 66,
+    reset_at: new Date(gatewayNow + 4 * HOUR).toISOString(),
+    forecast: {
+      ...observation,
+      observed_at: new Date(gatewayNow - 5_000).toISOString(),
+      projected_remaining: 0,
+      verdict: "exceeds",
+      hours_to_zero: 0.5,
+    },
+  };
+  // Raw client clock would reject a 5-minute-ahead observed_at, but gateway clock accepts it.
+  assert.equal(ctx.windowForecast(w, clientNow), null);
+  const gwNow = ctx.gatewayNowMs(clientNow);
+  assert.equal(gwNow, gatewayNow);
+  const f = ctx.windowForecast(w, gwNow);
+  assert.ok(f);
+  assert.equal(Math.round(ctx.forecastFill(f, gwNow)), 1795);
+
+  // Switching to another gateway does not inherit the remote offset.
+  ctx.noteActiveGateway(local);
+  assert.equal(ctx.gatewayNowMs(clientNow), clientNow);
 });
 
 function sparkline(node) {

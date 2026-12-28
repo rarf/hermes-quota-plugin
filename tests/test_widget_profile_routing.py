@@ -149,6 +149,8 @@ const makeUseQuota = new Function(
   "writeSnapshot",
   "readSnapshot",
   "refreshQuotaCache",
+  "noteActiveGateway",
+  "noteGatewayClock",
   `${source.slice(useQuotaStart, useQuotaEnd)}\nreturn useQuota;`,
 );
 
@@ -189,6 +191,8 @@ const makeUseQuota = new Function(
     api.writeSnapshot,
     api.readSnapshot,
     api.refreshQuotaCache,
+    () => {},
+    () => {},
   );
   const hookOptions = useQuota();
   focusedOwner = { connectionId: "remote-b", profile: "shared" };
