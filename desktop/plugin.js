@@ -8,8 +8,8 @@
  *
  * Route /quota (full pane) + docked right pane + sidebar nav.
  *
- * Data path: host.requestProfile(route, 'cli.exec', {argv: ['quota', 'status', '--json']})
- *   → focused profile's Hermes CLI → quota_cache.json (offline, fast).
+ * Data path: plugin.quota.cached; older gateways use cli.exec with --cached.
+ *   → focused profile's quota plugin → quota_cache.json (offline, fast).
  * Refresh: host.requestProfile(route, 'cli.exec', {argv: ['quota', 'refresh']}).
  *
  * SINGLE SOURCE FILE: keep only at <hermes home>/desktop-plugins/quota/plugin.js.
@@ -1243,11 +1243,33 @@ async function quotaCli(scope, argv, timeoutMs = CLI_TIMEOUT_MS, options) {
 	let timer = null;
 	let expired = false;
 	const deadline = Date.now() + timeoutMs;
+	// Prefer a profile-bound snapshot; never retry timeout/permission errors via CLI.
+	async function readCached(route) {
+		if (argv.length !== 4 || argv[0] !== "quota" || argv[1] !== "status" ||
+			argv[2] !== "--json" || argv[3] !== "--cached") return null;
+		const remaining = deadline - Date.now();
+		if (expired || remaining <= 0) throw new Error("quota cli timeout");
+		const params = { profile: route ? route.targetProfile : scope.profile };
+		try {
+			const data = route
+				? await host.requestProfile(route, "plugin.quota.cached", params, remaining)
+				: await host.request("plugin.quota.cached", params);
+			if (!data?.providers || typeof data.providers !== "object" || Array.isArray(data.providers)) {
+				throw new Error("invalid quota snapshot");
+			}
+			return { code: 0, output: JSON.stringify(data) };
+		} catch (error) {
+			if (error?.code !== -32601) throw error;
+			return null;
+		}
+	}
 	try {
 		const result = await Promise.race([
 			(async () => {
 				if (!scope) throw new Error("focused quota profile unavailable");
 				if (scope.live) {
+					const snapshot = await readCached(null);
+					if (snapshot) return snapshot;
 					const remainingMs = deadline - Date.now();
 					if (expired || remainingMs <= 0) {
 						throw new Error("quota cli timeout");
@@ -1270,6 +1292,8 @@ async function quotaCli(scope, argv, timeoutMs = CLI_TIMEOUT_MS, options) {
 						`quota profile route ${matches.length ? "ambiguous" : "unavailable"}`,
 					);
 				}
+				const snapshot = await readCached(matches[0]);
+				if (snapshot) return snapshot;
 				const remainingMs = deadline - Date.now();
 				if (expired || remainingMs <= 0) {
 					throw new Error("quota cli timeout");
@@ -1336,7 +1360,7 @@ function useQuota() {
 				"status",
 				"--json",
 				"--cached",
-			]);
+			], 30_000); // Cached reads share the profile gateway queue.
 			// cli.exec exposes stdout and stderr as one string; parse the quota
 			// value while ignoring gateway diagnostics. Keep the full envelope so
 			// Keep the full envelope for cache age, timezone, and version metadata.

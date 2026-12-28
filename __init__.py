@@ -139,8 +139,20 @@ def _register_skill_if_supported(ctx: Any) -> bool:
         return False
 
 
+def _cached_rpc(params, *, session_id=None, **kwargs):
+    """Read the gateway-selected profile's existing cache without refreshing it."""
+    import json
+
+    if set(params) - {"profile", "session_id"}:
+        raise ValueError("Unexpected quota cache parameters")
+    return json.loads(commands._render_quota_json())
+
+
 def register(ctx) -> None:
     """Register supported quota surfaces without breaking older Hermes builds."""
+    register_rpc = getattr(ctx, "register_rpc", None)
+    if callable(register_rpc):
+        register_rpc("cached", _cached_rpc)
     _register_skill_if_supported(ctx)
     if _supports_hook(ctx, "footer"):
         ctx.register_hook("footer", footer_segment)
