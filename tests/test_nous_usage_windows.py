@@ -26,14 +26,14 @@ class NousUsageWindowsTests(unittest.TestCase):
             gauge("day", 325, RESET_MS, "Daily"),
             gauge("week", 1750),
             gauge("month", 625, RESET_MS + 1000),
-        ], auto_top_up_enabled=False))
+        ], auto_top_up_enabled=False, keep_going_on_credits=False))
         self.assertEqual([(w.label, w.used_percent, w.reset_at) for w in result.windows], [
             ("Today", 3.25, "2030-01-01T00:00:00.123000+00:00"),
             ("This week", 17.5, None),
             ("This month", 6.25, "2030-01-01T00:00:01.123000+00:00"),
         ])
         self.assertEqual(result.account_balances[0].total_balance, "10")
-        self.assertEqual(result.details, ["Auto top-up off"])
+        self.assertEqual(result.details, ["Auto top-up off\u00a0\u00a0\u00a0•\u00a0\u00a0\u00a0Keep going on credits off"])
 
     def test_raw_gauges_keep_order_and_fallback_label(self):
         result = account_to_result(account([

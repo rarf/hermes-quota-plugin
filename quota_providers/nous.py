@@ -133,8 +133,13 @@ def account_to_result(account) -> QuotaResult:
         paused = getattr(window, "paused_reason", None)
         if isinstance(paused, str) and paused:
             result.details.append(f"Included usage paused: {paused}")
-        elif getattr(window, "auto_top_up_enabled", None) is False:
-            result.details.append("Auto top-up off")
+        else:
+            notes = [f"{label} {'on' if value else 'off'}" for label, value in (
+                ("Auto top-up", getattr(window, "auto_top_up_enabled", None)),
+                ("Keep going on credits", getattr(window, "keep_going_on_credits", None)),
+            ) if isinstance(value, bool)]
+            if notes:
+                result.details.append("\u00a0\u00a0\u00a0•\u00a0\u00a0\u00a0".join(notes))
     else:
         if balance is not None:
             money = _legacy_money_window(subscription, balance)
