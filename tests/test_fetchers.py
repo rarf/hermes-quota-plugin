@@ -178,8 +178,10 @@ class OpenAICodexFetcherTests(unittest.TestCase):
 
 def _nous_account(**overrides):
     """A stand-in for NousPortalAccountInfo shaped like the live free dump."""
-    base = dict(
+    base: dict[str, object] = dict(
         logged_in=True,
+        source="account_api",
+        fresh=True,
         subscription=None,
         paid_service_access=False,
         tool_access=None,
@@ -199,9 +201,12 @@ class NousPortalFetcherTests(unittest.TestCase):
         from quota_providers.builtin import _fetch_nous_portal
 
         fake_mod = types.ModuleType("hermes_cli.nous_account")
-        fake_mod.get_nous_portal_account_info = lambda *a, **k: account
+        native_fetch = mock.Mock(return_value=account)
+        setattr(fake_mod, "get_nous_portal_account_info", native_fetch)
         with mock.patch.dict(sys.modules, {"hermes_cli.nous_account": fake_mod}):
-            return _fetch_nous_portal()
+            result = _fetch_nous_portal()
+        native_fetch.assert_called_once_with(force_fresh=True)
+        return result
 
     def test_free_account_gets_honest_card(self):
         acct = _nous_account(
@@ -220,6 +225,11 @@ class NousPortalFetcherTests(unittest.TestCase):
     def test_paid_subscription_builds_percent_window(self):
         acct = _nous_account(
             paid_service_access=True,
+            paid_service_access_info=types.SimpleNamespace(
+                total_usable_credits=88.42,
+                subscription_credits_remaining=88.42,
+                purchased_credits_remaining=0,
+            ),
             subscription=types.SimpleNamespace(
                 monthly_credits=110.0,
                 credits_remaining=88.42,
@@ -233,9 +243,9 @@ class NousPortalFetcherTests(unittest.TestCase):
         self.assertEqual(res.plan, "Super")
         self.assertEqual(len(res.windows), 1)
         w = res.windows[0]
-        self.assertEqual(w.label, "Subscription")
+        self.assertEqual(w.label, "Money")
         self.assertAlmostEqual(w.used_percent, (110.0 - 88.42) / 110.0 * 100.0, places=2)
-        self.assertTrue(any("$88.42 of $110.00" in d for d in res.details))
+        self.assertEqual(res.account_balances[0].total_balance, "88.42")
 
     def test_paid_spend_without_credit_cap_gets_details(self):
         acct = _nous_account(
@@ -260,6 +270,17 @@ class NousPortalFetcherTests(unittest.TestCase):
     def test_not_logged_in_is_unavailable(self):
         res = self._fetch_with(_nous_account(logged_in=False))
         self.assertEqual(res.unavailable_reason, "not-logged-in")
+
+    def test_fetch_error_does_not_expose_native_exception(self):
+        from quota_providers.builtin import _fetch_nous_portal
+
+        fake_mod = types.ModuleType("hermes_cli.nous_account")
+        setattr(fake_mod, "get_nous_portal_account_info", mock.Mock(side_effect=RuntimeError("private detail")))
+        with mock.patch.dict(sys.modules, {"hermes_cli.nous_account": fake_mod}):
+            result = _fetch_nous_portal()
+        self.assertEqual(result.unavailable_reason, "fetch-error")
+        self.assertEqual(result.details, [])
+        self.assertEqual(result.account_balances, [])
 
     def test_fetcher_never_raises(self):
         # account object missing every attribute must degrade, not crash
