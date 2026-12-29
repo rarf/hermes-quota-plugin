@@ -149,7 +149,9 @@ const makeUseQuota = new Function(
   "writeSnapshot",
   "readSnapshot",
   "refreshQuotaCache",
-  `${source.slice(useQuotaStart, useQuotaEnd)}\nreturn useQuota;`,
+  "useRef",
+  "useEffect",
+  `${source.slice(useQuotaStart, useQuotaEnd)}\nreturn { useQuota, usePane: usePaneQuota };`,
 );
 
 (async () => {
@@ -176,12 +178,14 @@ const makeUseQuota = new Function(
   };
   const hookInvalidated = [];
   const refreshIntervalAtom = {};
-  const useQuota = makeUseQuota(
+  const paneRef = { current: null };
+  let queryResult;
+  const { useQuota, usePane } = makeUseQuota(
     host,
     refreshIntervalAtom,
     () => ({ invalidateQueries: (request) => hookInvalidated.push(request.queryKey) }),
-    (atom) => atom === refreshIntervalAtom ? 60 : focusedOwner,
-    (options) => options,
+    (atom) => atom === refreshIntervalAtom ? 60 : atom.get(),
+    (options) => queryResult ?? options,
     api.normalizeQuotaScope,
     api.quotaQueryKey,
     api.quotaCli,
@@ -189,12 +193,46 @@ const makeUseQuota = new Function(
     api.writeSnapshot,
     api.readSnapshot,
     api.refreshQuotaCache,
+    () => paneRef,
+    (effect) => effect(),
   );
   const hookOptions = useQuota();
   focusedOwner = { connectionId: "remote-b", profile: "shared" };
   const hookData = await hookOptions.queryFn();
   await new Promise((resolve) => setImmediate(resolve));
   const hookCalls = calls.splice(0);
+
+  // The focused owner can disappear during queue admission while the
+  // gateway is still bound to the same connection and profile.
+  let connection = ownerA.connectionId;
+  let profile = ownerA.profile;
+  host.state.connectionId = { get: () => connection };
+  host.state.gatewayProfile = { get: () => profile };
+  host.state.focusedSessionProfile = { get: () => profile };
+  function duringResume(nextConnection, nextProfile) {
+    focusedOwner = ownerA;
+    connection = ownerA.connectionId;
+    profile = ownerA.profile;
+    queryResult = { data: hookData };
+    usePane();
+    focusedOwner = null;
+    connection = nextConnection;
+    profile = nextProfile;
+    queryResult = {};
+    return usePane().data ?? null;
+  }
+  const sameBackend = duringResume(ownerA.connectionId, ownerA.profile);
+  const otherConnection = duringResume(ownerB.connectionId, ownerA.profile);
+  const otherProfile = duringResume(ownerA.connectionId, "other");
+  focusedOwner = ownerA;
+  queryResult = { isError: true };
+  const failedReload = usePane().data ?? null;
+  queryResult = undefined;
+  nextResult = { code: 0, output: JSON.stringify({ age_s: 1, providers: {} }) };
+  const emptyRejected = await hookOptions.queryFn().then(() => false, () => true);
+  const savedAfterEmpty = api.readSnapshot(ownerA);
+  calls.splice(0);
+  focusedOwner = ownerB;
 
   nextResult = { code: 127, output: "quota: command not found" };
   let failure = "";
@@ -338,6 +376,7 @@ const makeUseQuota = new Function(
     hookEnabled: hookOptions.enabled,
     hookPlaceholder: hookOptions.placeholderData,
     hookData,
+    sameBackend, otherConnection, otherProfile, failedReload, emptyRejected, savedAfterEmpty,
     hookCalls,
     hookInvalidated,
     failure,
@@ -483,6 +522,18 @@ class WidgetProfileRoutingTests(unittest.TestCase):
             [["quota", "widget", "remote-a", "shared"]],
             self.result["invalidated"],
         )
+
+    def test_queue_resume_keeps_cards_only_on_the_same_backend(self) -> None:
+        self.assertEqual(self.result["hookData"], self.result["sameBackend"])
+        self.assertIsNone(self.result["otherConnection"])
+        self.assertIsNone(self.result["otherProfile"])
+
+    def test_failed_reload_keeps_scoped_snapshot(self) -> None:
+        self.assertEqual(self.result["hookData"], self.result["failedReload"])
+
+    def test_empty_poll_cannot_erase_previous_cards(self) -> None:
+        self.assertEqual(self.result["hookData"], self.result["savedAfterEmpty"])
+        self.assertTrue(self.result["emptyRejected"])
 
     def test_query_keys_and_snapshots_are_scope_isolated(self) -> None:
         self.assertNotEqual(*self.result["queryKeys"])

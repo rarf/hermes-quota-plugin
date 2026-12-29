@@ -1349,7 +1349,10 @@ function useQuota() {
 				// reload afterwards painted nothing. The refresh below still
 				// fires, so a transient gateway diagnostic self-heals.
 			}
-			if (data) writeSnapshot(scope, data);
+			// An empty poll during a reconnect must not erase a usable snapshot.
+			const empty = !Object.keys(data?.providers || {}).length;
+			const preserve = empty && Object.keys(readSnapshot(scope)?.providers || {}).length > 0;
+			if (data && !preserve) writeSnapshot(scope, data);
 			// Missing age (no cache yet on this gateway) counts as stale.
 			const rawAge = data ? data.age_s : null;
 			// `>=`, not `>`: a payload exactly one interval old is already due.
@@ -1364,6 +1367,7 @@ function useQuota() {
 					if (refreshed) qc.invalidateQueries({ queryKey });
 				});
 			}
+			if (preserve) throw new Error("Quota snapshot temporarily empty");
 			return data;
 		},
 		placeholderData: readSnapshot(scope),
@@ -1375,6 +1379,35 @@ function useQuota() {
 		staleTime: Math.max(5_000, Math.floor(intervalMs / 2)),
 		retry: 1,
 	});
+}
+
+// Queueing a message can temporarily unset the focused owner during session
+// resume. Keep cards for display only; never infer a route for reads or actions.
+function usePaneQuota() {
+	const result = useQuota();
+	const owner = useValue(host.state.focusedSessionOwner);
+	const scope = normalizeQuotaScope(owner);
+	const last = useRef(null);
+	// Older hosts may not expose the gateway atoms. Without a matching
+	// connection and profile, do not reuse another chat's cards.
+	const connection = useValue(host.state.connectionId || host.state.focusedSessionOwner);
+	const gatewayProfile = useValue(host.state.gatewayProfile || host.state.focusedSessionProfile || host.state.focusedSessionOwner);
+	const profile = useValue(host.state.focusedSessionProfile || host.state.gatewayProfile || host.state.focusedSessionOwner);
+	const sameBackend = !!connection && !!gatewayProfile && last.current?.connectionId === connection &&
+		last.current.profile === gatewayProfile && (!profile || profile === gatewayProfile);
+	const keep = !owner && sameBackend ? last.current.data : null;
+	// React Query drops placeholderData on a failed initial fetch. Retain the
+	// error flag so the pane still marks the restored snapshot as stale.
+	const data = result.data ?? (result.isError && scope ? readSnapshot(scope) : undefined);
+	useEffect(() => {
+		if (scope && Object.keys(data?.providers || {}).length) {
+			last.current = { connectionId: scope.connectionId, profile: scope.profile, data };
+		} else if (owner || !sameBackend) {
+			last.current = null;
+		}
+	});
+	if (keep) return { data: keep, isError: false, isLoading: false };
+	return data === result.data ? result : { ...result, data };
 }
 
 // The bar is a clipped single line: a chip must never wrap or get squeezed.
@@ -2596,7 +2629,7 @@ function QuotaPane({ page = false } = {}) {
 	const t = useQT();
 	const qc = useQueryClient();
 	const [view, setView] = useState("list"); // 'list' | 'settings'
-	const { data, isError, isLoading } = useQuota();
+	const { data, isError, isLoading } = usePaneQuota();
 	// Formatters follow the payload's configured timezone.
 	noteDataTimeZone(data);
 	// Agent monitor tabs. Every hook runs unconditionally; the views only read
@@ -7186,7 +7219,7 @@ const I18N_EN = {
 	backTip: "Back to quota",
 	loading: "Loading…",
 	error: "Quota backend unavailable",
-	errorStale: "Backend unreachable — showing the last good data.",
+	errorStale: "Backend unreachable. Reconnecting…",
 	empty: "No quota data yet.",
 	emptyHint: "Quota data is being initialized automatically…",
 	unavailable: (reason) => `unavailable (${reason})`,
