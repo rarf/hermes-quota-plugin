@@ -336,6 +336,13 @@ const STATUSBAR_MODE_DEFAULT = "all";
 
 const statusbarModeAtom = atom(STATUSBAR_MODE_DEFAULT);
 
+// statusbarProviders: 'names' labels each chip with the provider name; 'icons'
+// shows its mark instead. The full name stays in the tip and the aria-label.
+const STATUSBAR_PROVIDERS_KEY = "statusbarProviders";
+const STATUSBAR_PROVIDERS_DEFAULT = "names";
+
+const statusbarProvidersAtom = atom(STATUSBAR_PROVIDERS_DEFAULT);
+
 // paneDetail: 'dense' shows every window, reset time and detail line per
 // provider; 'clean' collapses to the rings (label, % left and reset time).
 const PANE_DETAIL_KEY = "paneDetail";
@@ -350,10 +357,20 @@ function applyStoredStatusbarMode() {
 		["all", "worst"],
 		STATUSBAR_MODE_DEFAULT,
 	);
+	applyStored(
+		STATUSBAR_PROVIDERS_KEY,
+		statusbarProvidersAtom,
+		["names", "icons"],
+		STATUSBAR_PROVIDERS_DEFAULT,
+	);
 }
 
 function setStatusbarMode(mode) {
 	setStored(STATUSBAR_MODE_KEY, mode, statusbarModeAtom);
+}
+
+function setStatusbarProviders(style) {
+	setStored(STATUSBAR_PROVIDERS_KEY, style, statusbarProvidersAtom);
 }
 
 function applyStoredPaneDetail() {
@@ -602,6 +619,36 @@ function ProviderBadge({ pid }) {
 			"inline-flex h-5 w-5 shrink-0 items-center justify-center rounded bg-(--ui-control-hover-background) text-[0.625rem] font-semibold uppercase tracking-wide text-(--ui-text-secondary)",
 		children: meta.mono,
 	});
+}
+
+// Provider mark sized for a status-bar chip. Decorative: the chip's aria-label
+// already names the provider.
+function ChipProviderIcon({ pid }) {
+	const base = baseProviderId(pid);
+	const svg = PROVIDER_SVGS[base];
+	return svg
+		? jsx("svg", {
+				"aria-hidden": true,
+				"data-chip-icon": base,
+				viewBox: svg.viewBox,
+				width: 12,
+				height: 12,
+				fill: "currentColor",
+				style: { display: "block", flexShrink: 0 },
+				dangerouslySetInnerHTML: { __html: svg.body },
+			})
+		: jsx("span", { "aria-hidden": true, "data-chip-icon": base, style: { fontWeight: 600 }, children: providerMeta(pid).mono });
+}
+
+// The icon takes the ring's place, so a low or critical value carries the colour.
+function iconValueStyle(tone) {
+	return tone === "bad" || tone === "warn" ? { color: toneColor(tone) } : {};
+}
+
+// Some tips list only accounts or windows. With icons nothing else spells the
+// provider out, so make sure its name leads the hover text.
+function namedTip(name, tip) {
+	return tip.includes(name) ? tip : `${name}\n${tip}`;
 }
 
 // ---- severity helpers -----------------------------------------------------
@@ -1408,6 +1455,7 @@ function QuotaChipWithBar() {
 	noteDataTimeZone(data);
 	const stale = useCodexStale(data, isError || isPlaceholderData);
 	const alerts = useQuotaChipAlerts();
+	const asIcons = useValue(statusbarProvidersAtom) === "icons";
 	const providers =
 		data && data.providers ? statusEntries(data.providers, stale) : [];
 	const special = data && data.providers && isProviderEnabled("openai-codex") && data.providers["openai-codex"]
@@ -1415,6 +1463,7 @@ function QuotaChipWithBar() {
 	let worst = null;
 	let worstLabel = "";
 	let worstProvider = null;
+	let worstPid = "";
 	for (const [pid, p] of providers) {
 		if (!isProviderEnabled(pid)) continue;
 		const r = p?.unavailable_reason ? null : p?.display_accounts ? p.display_remaining : worstWindow(p);
@@ -1423,6 +1472,7 @@ function QuotaChipWithBar() {
 			worst = r;
 			worstLabel = providerDisplayName(pid, p);
 			worstProvider = p;
+			worstPid = pid;
 		}
 	}
 	if (worst == null) {
@@ -1439,7 +1489,8 @@ function QuotaChipWithBar() {
 	const alert = mergeChipAlerts(providers.filter(([pid]) => isProviderEnabled(pid)).map(([pid, p]) => alerts(pid, p)));
 	const tone = toneForRemaining(worst);
 	const tip = makeWorstTip(worstLabel, worst, data && data.providers, stale, special);
-	const valueText = worstLabel + " " + (worstProvider?.display_accounts ? codexValue(worst) : fmtPct(worst));
+	const worstValue = worstProvider?.display_accounts ? codexValue(worst) : fmtPct(worst);
+	const valueText = worstLabel + " " + worstValue;
 	const button = jsxs("button", {
 		type: "button",
 		"aria-label": valueText + chipAlertAria(alert) + " · " + tr("chipQuotaOpen"),
@@ -1447,10 +1498,13 @@ function QuotaChipWithBar() {
 			"qm-sb-chip inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded cursor-pointer hover:bg-(--chrome-action-hover) transition-colors",
 		style: CHIP_NOWRAP,
 		children: [
-			jsx(Ring, { value: worst, tone, size: 13, stroke: 2, label: fmtPct(worst) }),
+			asIcons
+				? jsx(ChipProviderIcon, { pid: worstPid })
+				: jsx(Ring, { value: worst, tone, size: 13, stroke: 2, label: fmtPct(worst) }),
 			jsx("span", {
 				className: "text-[0.6875rem] text-(--ui-text-secondary)",
-				children: valueText,
+				style: asIcons ? iconValueStyle(tone) : undefined,
+				children: asIcons ? worstValue : valueText,
 			}),
 			// Layout A: a multi-account winner counts its other saved accounts.
 			worstProvider?.display_accounts?.length > 1
@@ -1459,7 +1513,7 @@ function QuotaChipWithBar() {
 			jsx(ChipAlert, { alert }),
 		],
 	});
-	return jsx(ChipPopover, { tip, kind: "quota", width: 300, card: (close) => jsx(QuotaCard, { close }), children: button });
+	return jsx(ChipPopover, { tip: asIcons ? namedTip(worstLabel, tip) : tip, kind: "quota", width: 300, card: (close) => jsx(QuotaCard, { close }), children: button });
 }
 
 // Only explicit saved labels are display text; never infer an identity.
@@ -1567,6 +1621,8 @@ function ProviderChip({ pid, provider, alert = null, special = null }) {
 	const dot = toneColor(tone);
 	const label = providerDisplayName(pid, provider);
 	const tip = makeProviderTip(pid, provider, special);
+	const asIcons = useValue(statusbarProvidersAtom) === "icons";
+	const strike = staleValue ? { textDecoration: "line-through" } : undefined;
 	const button = jsxs(
 		"button",
 		{
@@ -1580,23 +1636,27 @@ function ProviderChip({ pid, provider, alert = null, special = null }) {
 			children: [
 				// A percentage gets Agent Bar's mini ring; balance/availability-only
 				// providers keep the plain dot.
-				r != null
-					? jsx(Ring, { value: r, tone, size: 13, stroke: 2, label: fmtPct(r) })
-					: jsx("span", { className: "inline-block h-1.5 w-1.5 rounded-full", style: { background: dot } }),
-				jsx("span", { children: label }),
-				jsx("span", { className: "tabular-nums", style: staleValue ? { textDecoration: "line-through" } : undefined, children: value }),
+				...(asIcons
+					? [jsx(ChipProviderIcon, { pid })]
+					: [
+							r != null
+								? jsx(Ring, { value: r, tone, size: 13, stroke: 2, label: fmtPct(r) })
+								: jsx("span", { className: "inline-block h-1.5 w-1.5 rounded-full", style: { background: dot } }),
+							jsx("span", { children: label }),
+						]),
+				jsx("span", { className: "tabular-nums", style: asIcons ? { ...iconValueStyle(tone), ...strike } : strike, children: value }),
 				// Layout A: other saved Codex accounts are counted, never hidden;
 				// all of them stay reachable from the quota popover.
 				...(provider?.display_accounts?.length > 1
 					? [jsx("span", { "data-chip-more": provider.display_accounts.length - 1, style: { color: "var(--ui-text-quaternary)" }, children: `+${provider.display_accounts.length - 1}` }, "more")]
 					: []),
 				// No alert -> no child at all: a plain chip keeps exactly
-				// [dot/ring, name, value].
+				// [dot/ring, name, value], or [icon, value] with icons.
 				...(alert ? [jsx(ChipAlert, { alert })] : []),
 			],
 		},
 	);
-	return jsx(ChipPopover, { tip, kind: "quota", width: 300, card: (close) => jsx(QuotaCard, { close }), children: button });
+	return jsx(ChipPopover, { tip: asIcons ? namedTip(label, tip) : tip, kind: "quota", width: 300, card: (close) => jsx(QuotaCard, { close }), children: button });
 }
 
 // The limiting known window of one row: its account, label and remaining %.
@@ -1633,6 +1693,7 @@ function ProviderGroupChip({ base, entries, alert = null, special }) {
 	const more = entries.length - 1;
 	const value = limit ? fmtPct(limit.r) : tr("valueUnknown");
 	const summary = limit ? `${limit.account} · ${limit.label} ${value}` : value;
+	const asIcons = useValue(statusbarProvidersAtom) === "icons";
 	const button = jsxs(
 		"button",
 		{
@@ -1644,18 +1705,19 @@ function ProviderGroupChip({ base, entries, alert = null, special }) {
 			),
 			style: CHIP_NOWRAP,
 			children: [
+				...(asIcons ? [jsx(ChipProviderIcon, { pid: base }, "icon")] : []),
 				...entries.map(([pid, provider], index) =>
 					jsx("span", {
 						className: "inline-block h-1.5 w-1.5 rounded-full",
 						style: { background: toneColor(providerTone(provider)) },
 					}, `${pid}-light-${index}`),
 				),
-				jsx("span", { children: name }, "name"),
+				...(asIcons ? [] : [jsx("span", { children: name }, "name")]),
 				limit
 					? jsx("span", { "data-chip-account": limit.account, style: { ...UI.ellipsis, maxWidth: 96, color: "var(--ui-text-secondary)" }, children: limit.account }, "account")
 					: null,
 				limit ? jsx("span", { "data-chip-window": limit.label, children: limit.label }, "window") : null,
-				jsx("span", { className: "tabular-nums", children: value }, "value"),
+				jsx("span", { className: "tabular-nums", style: asIcons && limit ? iconValueStyle(toneForRemaining(limit.r)) : undefined, children: value }, "value"),
 				jsx("span", { "data-chip-more": more, style: { color: "var(--ui-text-quaternary)" }, children: `+${more}` }, "more"),
 				// The cell owns every sibling's countdown/forecast: the merged
 				// alert uses the fullest reset and the earliest fill, exactly
@@ -2422,6 +2484,22 @@ function StatusbarModeControl() {
 	});
 }
 
+function StatusbarProvidersControl() {
+	const t = useQT();
+	const style = useValue(statusbarProvidersAtom);
+	return jsx(SettingRow, {
+		label: t("statusbarProvidersLabel"),
+		children: jsx(SegmentedControl, {
+			value: style,
+			onChange: (v) => setStatusbarProviders(v),
+			options: [
+				{ id: "names", label: t("statusbarProvidersNames") },
+				{ id: "icons", label: t("statusbarProvidersIcons") },
+			],
+		}),
+	});
+}
+
 // Cherry-picker: toggle list of providers
 function DisabledProvidersControl() {
 	const t = useQT();
@@ -2507,6 +2585,7 @@ function QuotaSettings() {
 				children: [
 					jsx(ShowStatusBarControl, {}, "show"),
 					jsx(StatusbarModeControl, {}, "mode"),
+					jsx(StatusbarProvidersControl, {}, "providers"),
 					jsx(QuotaAlertsControl, {}, "quotaAlerts"),
 					jsx(AgentsChipControl, {}, "agents"),
 					jsx(ContextChipControl, {}, "context"),
@@ -7204,6 +7283,9 @@ const I18N_EN = {
 	statusbarModeLabel: "Status bar mode",
 	statusbarModeAll: "All providers",
 	statusbarModeWorst: "Worst only",
+	statusbarProvidersLabel: "Show providers as",
+	statusbarProvidersNames: "Names",
+	statusbarProvidersIcons: "Icons",
 	paneDetailLabel: "Pane detail",
 	paneDetailClean: "Clean",
 	paneDetailCleanHint: "Rings and reset times",
@@ -7645,6 +7727,9 @@ const I18N_TR = {
 	statusbarModeLabel: "Durum çubuğu",
 	statusbarModeAll: "Tüm sağlayıcılar",
 	statusbarModeWorst: "Yalnız en düşük",
+	statusbarProvidersLabel: "Sağlayıcı gösterimi",
+	statusbarProvidersNames: "Adlar",
+	statusbarProvidersIcons: "Simgeler",
 	paneDetailLabel: "Panel ayrıntısı",
 	paneDetailClean: "Sade",
 	paneDetailCleanHint: "Halkalar ve sıfırlanma zamanları",
@@ -8107,6 +8192,9 @@ const I18N_DE = {
 	statusbarModeLabel: "Statusleisten-Modus",
 	statusbarModeAll: "Alle Anbieter",
 	statusbarModeWorst: "Nur der niedrigste",
+	statusbarProvidersLabel: "Anbieter anzeigen als",
+	statusbarProvidersNames: "Namen",
+	statusbarProvidersIcons: "Symbole",
 	paneDetailLabel: "Detailgrad",
 	paneDetailClean: "Schlicht",
 	paneDetailCleanHint: "Ringe und Reset-Zeiten",
@@ -8547,6 +8635,9 @@ const I18N_ES = {
 	statusbarModeLabel: "Modo de la barra de estado",
 	statusbarModeAll: "Todos los proveedores",
 	statusbarModeWorst: "Solo el peor",
+	statusbarProvidersLabel: "Mostrar proveedores como",
+	statusbarProvidersNames: "Nombres",
+	statusbarProvidersIcons: "Iconos",
 	paneDetailLabel: "Detalle del panel",
 	paneDetailClean: "Limpio",
 	paneDetailCleanHint: "Anillos y horas de reinicio",
@@ -8987,6 +9078,9 @@ const I18N_FR = {
 	statusbarModeLabel: "Mode de la barre d'état",
 	statusbarModeAll: "Tous les fournisseurs",
 	statusbarModeWorst: "Le plus bas seulement",
+	statusbarProvidersLabel: "Affichage des fournisseurs",
+	statusbarProvidersNames: "Noms",
+	statusbarProvidersIcons: "Icônes",
 	paneDetailLabel: "Détail du panneau",
 	paneDetailClean: "Épuré",
 	paneDetailCleanHint: "Anneaux et heures de réinitialisation",
@@ -9427,6 +9521,9 @@ const I18N_RU = {
 	statusbarModeLabel: "Режим статус-бара",
 	statusbarModeAll: "Все провайдеры",
 	statusbarModeWorst: "Только худший",
+	statusbarProvidersLabel: "Вид провайдеров",
+	statusbarProvidersNames: "Названия",
+	statusbarProvidersIcons: "Значки",
 	paneDetailLabel: "Детализация панели",
 	paneDetailClean: "Просто",
 	paneDetailCleanHint: "Кольца и время сброса",
@@ -9867,6 +9964,9 @@ const I18N_JA = {
 	statusbarModeLabel: "ステータスバーの表示",
 	statusbarModeAll: "すべてのプロバイダー",
 	statusbarModeWorst: "最も低いものだけ",
+	statusbarProvidersLabel: "プロバイダーの表示",
+	statusbarProvidersNames: "名前",
+	statusbarProvidersIcons: "アイコン",
 	paneDetailLabel: "パネルの詳細度",
 	paneDetailClean: "シンプル",
 	paneDetailCleanHint: "リングとリセット時刻",
@@ -10307,6 +10407,9 @@ const I18N_ZH = {
 	statusbarModeLabel: "状态栏模式",
 	statusbarModeAll: "全部提供方",
 	statusbarModeWorst: "仅最低的",
+	statusbarProvidersLabel: "提供方显示为",
+	statusbarProvidersNames: "名称",
+	statusbarProvidersIcons: "图标",
 	paneDetailLabel: "面板详细程度",
 	paneDetailClean: "简洁",
 	paneDetailCleanHint: "圆环和重置时间",
@@ -10747,6 +10850,9 @@ const I18N_ZH_HANT = {
 	statusbarModeLabel: "狀態列模式",
 	statusbarModeAll: "全部提供方",
 	statusbarModeWorst: "僅最低的",
+	statusbarProvidersLabel: "提供方顯示為",
+	statusbarProvidersNames: "名稱",
+	statusbarProvidersIcons: "圖示",
 	paneDetailLabel: "面板詳細程度",
 	paneDetailClean: "簡潔",
 	paneDetailCleanHint: "圓環和重置時間",
@@ -11187,6 +11293,9 @@ const I18N_AR = {
 	statusbarModeLabel: "وضع شريط الحالة",
 	statusbarModeAll: "كل المزوّدين",
 	statusbarModeWorst: "الأدنى فقط",
+	statusbarProvidersLabel: "طريقة عرض المزوّدين",
+	statusbarProvidersNames: "أسماء",
+	statusbarProvidersIcons: "أيقونات",
 	paneDetailLabel: "تفاصيل اللوحة",
 	paneDetailClean: "بسيط",
 	paneDetailCleanHint: "الحلقات وأوقات إعادة الضبط",

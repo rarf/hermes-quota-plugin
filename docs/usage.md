@@ -52,6 +52,9 @@ Antigravity (Google AI Pro)
 
 - Compact chip with your **lowest remaining quota**, or every provider side by
   side (`Status bar mode`).
+- `Show providers as` picks the provider **name** or its **icon**. With icons the
+  chip is narrower; the full name stays in the hover text, and a low value is
+  coloured because the ring is gone.
 - Hover for the full breakdown: **every provider and every window** (Session,
   Spark 5h, Spark Weekly…) with `% left` and time-to-reset.
 
@@ -103,6 +106,7 @@ Everything lives in the pane's **Quota Settings** view and persists locally:
 | Setting | Values | Default |
 | --- | --- | --- |
 | Status bar mode | `all providers` · `worst only` | `all providers` |
+| Show providers as | `names` · `icons` | `names` |
 | Show status bar indicator | on · off (the Hermes status bar must also be visible: ⌘K → Toggle status bar) | on |
 | Pane detail | `clean` — rings with their reset times · `dense` — adds forecasts, history and detail lines | `dense` |
 | Reset format | `relative` (`2h 15m (14:30)`) · `absolute` (`14:30`) | `relative` |
