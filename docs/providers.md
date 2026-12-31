@@ -11,6 +11,7 @@
 | `kimi` | Hermes `kimi-coding` auth (dotenv/pool) or `~/kimi_session.json` | Session (5h), Monthly, and rate windows from `api.kimi.com/coding/v1/usages` |
 | `openrouter` | Hermes native API key + saved credential pool | Per-key caps/usage and one explicitly scoped account wallet; see below |
 | `deepseek` | Native DeepSeek API key | Account balances in USD/CNY and API-call availability, no fabricated percentage |
+| `phoenix-grove` | Hermes `phoenix-grove` API key (`providers:` config entry / its `key_env`) | `GET /v1/usage`: 5-hour, Weekly, Monthly, Bank (rollover days against `cap_days`, no reset clock — drawn on only when another window runs out) and Flash rings, plus the provider's summary |
 | `opencode-go` | API key | See the OpenCode note below |
 | `zai` | Z.ai API key | GLM Coding Plan Session, Weekly and web-tools windows |
 | `commandcode` | Command Code CLI `~/.commandcode/auth.json`, then Hermes `commandcode` API-key auth | 5h, Weekly, and a known-plan Cycle window |

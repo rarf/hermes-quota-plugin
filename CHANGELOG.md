@@ -3,6 +3,12 @@
 Newest first. Each entry matches an annotated `vX.Y.Z` tag; the tag message is
 the release note.
 
+## 3.2.0 — 2026-12-30
+
+- Phoenix Grove: new provider card from `GET /v1/usage` with five rings —
+  5-hour, Weekly, Monthly, Bank (rollover days against the plan cap, drawn on
+  only when a window runs out) and Flash — plus the account summary.
+
 ## 3.1.0 — 2026-11-06
 
 - Desktop Quota: every saved account and every quota window is visible at
