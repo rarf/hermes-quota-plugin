@@ -26,15 +26,20 @@ def resolve_api_key(provider: str):
 urlopen = urlopen_no_redirect
 
 
-def get_json(url: str, secret: str, timeout: float | None = None):
+def get_json(url: str, secret: str, timeout: float | None = None, *, user_agent: str | None = None):
     """Return (payload, safe reason); never expose response/error text.
 
     *timeout* defaults to 7 s when omitted, which preserves backward
     compatibility for all existing callers.  Pass ``deadline.slice(cap)``
-    when budget enforcement is needed.
+    when budget enforcement is needed.  *user_agent* overrides urllib's
+    default UA for endpoints behind a WAF that blocks it (Phoenix Grove's
+    Cloudflare answers ``Python-urllib`` with 403 error 1010).
     """
     try:
-        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {secret}", "Accept": "application/json"})
+        headers = {"Authorization": f"Bearer {secret}", "Accept": "application/json"}
+        if user_agent:
+            headers["User-Agent"] = user_agent
+        req = urllib.request.Request(url, headers=headers)
         with urlopen(req, timeout=timeout if timeout is not None else 7) as response:
             body = response.read(1024 * 1024 + 1)
         if len(body) > 1024 * 1024:
