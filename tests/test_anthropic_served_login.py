@@ -128,6 +128,44 @@ class ServedClaudeCodeLoginTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assertEqual(result.windows[0].used_percent, 91.0)
 
+    def _with_core_api_key(self):
+        """Core resolves a Console API key, which has no account limits to read."""
+        for patch in (
+            mock.patch.object(b, "_core_anthropic_token", return_value="synthetic-api-key"),
+            mock.patch.object(b, "_core_anthropic_is_oauth", return_value=False),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_a_core_api_key_does_not_hide_the_served_login(self):
+        self._with_core_api_key()
+        self._with_core(snapshot=_snapshot())
+        result = self.fetch()
+        self.assertEqual(self.calls, [PROVIDER])
+        self.assertIsNone(result.unavailable_reason)
+        self.assertEqual(len(result.windows), 3)
+
+    def test_a_core_api_key_without_served_login_keeps_its_reason(self):
+        self._with_core_api_key()
+        self._with_core(profiles=())
+        self.assertEqual(self.fetch().unavailable_reason, b._ANTHROPIC_OAUTH_REQUIRED_REASON)
+
+    def test_multi_account_core_api_key_uses_the_served_login(self):
+        self._with_core_api_key()
+        self._with_core(snapshot=_snapshot())
+        with mock.patch.object(b, "_claude_account_results", return_value=[]):
+            result = b._fetch_anthropic_multi([{"id": "work", "label": "Work", "config_dir": "/x"}])
+        self.assertEqual(self.calls, [PROVIDER])
+        self.assertIsNone(result.unavailable_reason)
+        self.assertEqual(len(result.windows), 3)
+
+    def test_multi_account_core_api_key_without_served_login_keeps_its_reason(self):
+        self._with_core_api_key()
+        self._with_core(profiles=())
+        with mock.patch.object(b, "_claude_account_results", return_value=[]):
+            result = b._fetch_anthropic_multi([{"id": "work", "label": "Work", "config_dir": "/x"}])
+        self.assertEqual(result.unavailable_reason, b._ANTHROPIC_OAUTH_REQUIRED_REASON)
+
     def test_multi_account_primary_uses_the_served_login(self):
         self._with_core(snapshot=_snapshot())
         with mock.patch.object(b, "_claude_account_results", return_value=[]) as extra:

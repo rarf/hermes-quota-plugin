@@ -1066,7 +1066,7 @@ def _fetch_anthropic_single() -> QuotaResult:
     except Exception:
         return build_unavailable("anthropic", "fetch-error")
     if payload is None:
-        if reason == "no-credentials":
+        if reason in ("no-credentials", _ANTHROPIC_OAUTH_REQUIRED_REASON):
             served = _fetch_anthropic_via_serving_provider()
             if served is not None:
                 return served
@@ -1094,7 +1094,8 @@ def _fetch_anthropic_multi(entries: list[dict[str, Any]]) -> QuotaResult:
         primary = _fetch_anthropic_via_serving_provider()
         primary_reason = None if primary else "no-credentials"
     elif _core_anthropic_is_oauth(token) is False:
-        primary_reason = _ANTHROPIC_OAUTH_REQUIRED_REASON
+        primary = _fetch_anthropic_via_serving_provider()
+        primary_reason = None if primary else _ANTHROPIC_OAUTH_REQUIRED_REASON
     else:
         payload, reason = _request_anthropic_usage(
             token, timeout=deadline.slice(_ANTHROPIC_TIMEOUT_S))
